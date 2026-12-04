@@ -1,0 +1,56 @@
+/* Trang Quản trị. Dùng lại biến màu và các lớp chung của styles.css
+   (.card, .panel, .btn, .badge, .kv, .list…); ở đây chỉ thêm phần riêng. */
+
+.adm-section .section-title { margin-bottom: 8px; }
+.adm-hint { max-width: 68ch; margin-bottom: 16px; }
+.adm-body { display: grid; gap: 16px; }
+.adm-gap { margin-top: 16px; }
+
+/* Hàng nhập nhanh: ô chữ + nút. */
+.adm-inline { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.adm-inline select { width: auto; min-width: 200px; flex: 0 1 auto; }
+.adm-input {
+  flex: 1 1 240px; min-width: 0; min-height: 44px; padding: 10px 14px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-s);
+  background: var(--surface); color: var(--ink); outline: 0;
+  transition: border-color 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+.adm-input:focus { border-color: var(--action); box-shadow: 0 0 0 3px var(--ring); }
+.adm-inline select { min-height: 44px; }
+
+/* Một dòng trong danh sách: nội dung bên trái, nút bên phải. */
+.adm-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; }
+.adm-main { flex: 1 1 280px; min-width: 0; }
+.adm-main .card-meta { overflow-wrap: anywhere; }
+.adm-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.adm-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.adm-select { width: auto; min-width: 220px; max-width: 100%; min-height: 40px; padding: 6px 12px; }
+.adm-select:disabled { opacity: 0.55; }
+
+/* Ô chọn có nhãn. */
+.adm-check { display: flex !important; align-items: flex-start; gap: 10px; font-weight: 400; cursor: pointer; }
+.adm-check input[type="checkbox"] {
+  flex: none; width: 18px; height: 18px; min-height: 0; margin: 2px 0 0; padding: 0;
+  accent-color: var(--action);
+}
+.adm-fieldset { display: grid; gap: 10px; margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-s); }
+.adm-fieldset legend { padding: 0 6px; font-size: 14px; font-weight: 500; }
+.adm-fieldset[hidden] { display: none; }
+
+.adm-dialog { max-height: calc(100dvh - 32px); overflow-y: auto; }
+.adm-dialog input[readonly] { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 14px; }
+
+.adm-details { padding: 12px 16px; border: 1px solid var(--line); border-radius: var(--r-m); }
+.adm-details summary { cursor: pointer; font-weight: 500; }
+.adm-details p { margin-top: 12px; }
+.adm-code {
+  margin: 12px 0 4px; padding: 12px 14px; overflow-x: auto;
+  border-radius: var(--r-s); background: var(--surface-2); color: var(--ink);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 13px; line-height: 1.6;
+}
+
+@media (max-width: 640px) {
+  .adm-actions { width: 100%; }
+  .adm-select { width: 100%; }
+  .adm-inline select, .adm-inline .btn { flex: 1 1 100%; width: 100%; }
+}

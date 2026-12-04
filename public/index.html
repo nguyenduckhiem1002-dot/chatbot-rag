@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#243B74" />
+    <title>Trợ lý nội bộ Casla</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="preload" href="/fonts/be-vietnam-pro-vietnamese-400-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/be-vietnam-pro-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <script>
+      // Áp giao diện sáng/tối đã chọn trước khi vẽ trang để không bị nháy màu.
+      try {
+        var savedTheme = localStorage.getItem('theme');
+        if (savedTheme === 'light' || savedTheme === 'dark') document.documentElement.dataset.theme = savedTheme;
+      } catch (e) {}
+    </script>
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/admin.css" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Đi tới nội dung chính</a>
+
+    <!-- Logo Casla và bộ biểu tượng dùng chung (nét 1.75, cùng một họ). -->
+    <svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false">
+      <defs>
+        <symbol id="casla-logo" viewBox="4 6 294 91">
+          <g fill="currentColor">
+            <path d="M54.7,83.8C49.2,90.7,41.5,94,33.5,94C18.7,94,6.9,82.7,6.9,68.1s11.8-25.9,26.7-25.9c7.9,0,15.7,3.2,21.2,10.2l-7.6,5.7c-3.2-4.6-8-7.2-13.6-7.2c-8.9,0-17,7.5-17,17.2s8.1,17.2,17,17.2c5.6,0,10.6-2.6,13.8-6.9L54.7,83.8z" />
+            <path d="M135.8,78.6c3.7,4,8.9,6.7,14.7,6.7c7-0.1,11.9-2.7,11.9-7.4c0-11.1-32-0.4-32-20.6c0-8.9,9.3-14.9,20.6-14.9c8.2,0,14.9,2.6,19.8,7.6l-6.8,6.1c-4.5-4.4-8.6-5.9-13.4-5.9c-7.6,0-10.4,3.7-10.4,6.7c0,11.2,32,0,32,20.6c0,10.4-10.5,16.6-21.9,16.6c-7,0-15-2.6-21.3-9.2L135.8,78.6z" />
+            <polygon points="213.8,84.3 194.3,84.3 194.3,43.3 185.1,43.3 185.1,93 223,93 223,84.3" />
+            <polygon points="245.3,93 264.9,59.1 284.4,93 295.1,93 264.9,40.6 234.7,93" />
+          </g>
+          <g fill="var(--logo-gold, #C39D56)">
+            <polygon points="71.8,93 91.4,59.1 110.9,93 121.6,93 91.4,40.6 61.2,93" />
+            <path d="M91.4,38.1c1.2-7.7,4.6-12.1,11.3-14.5C96.1,21.1,92.6,16.7,91.4,9c-1.2,7.6-4.7,12.1-11.5,14.5C86.7,25.9,90.3,30.5,91.4,38.1z" />
+          </g>
+        </symbol>
+        <!-- Ngôi sao bốn cánh phía trên chữ A của logo. -->
+        <symbol id="casla-spark" viewBox="76.3 8.5 30 30">
+          <path fill="currentColor" d="M91.4,38.1c1.2-7.7,4.6-12.1,11.3-14.5C96.1,21.1,92.6,16.7,91.4,9c-1.2,7.6-4.7,12.1-11.5,14.5C86.7,25.9,90.3,30.5,91.4,38.1z" />
+        </symbol>
+
+        <g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <symbol id="i-chat" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" /></symbol>
+          <symbol id="i-forms" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /><path d="M10 9H8" /><path d="M16 13H8" /><path d="M16 17H8" /></symbol>
+          <symbol id="i-megaphone" viewBox="0 0 24 24"><path d="m3 11 18-5v12L3 14v-3z" /><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6" /></symbol>
+          <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 7v14" /><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z" /></symbol>
+          <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M21 4h-7" /><path d="M10 4H3" /><path d="M21 12h-9" /><path d="M8 12H3" /><path d="M21 20h-5" /><path d="M12 20H3" /><path d="M14 2v4" /><path d="M8 10v4" /><path d="M16 18v4" /></symbol>
+          <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /><path d="m9 12 2 2 4-4" /></symbol>
+          <symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" /><circle cx="12" cy="7" r="4" /></symbol>
+          <symbol id="i-login" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" /><path d="m10 17 5-5-5-5" /><path d="M15 12H3" /></symbol>
+          <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><path d="m16 17 5-5-5-5" /><path d="M21 12H9" /></symbol>
+          <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" /><path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" /></symbol>
+          <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" /></symbol>
+          <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7" /><path d="M12 19V5" /></symbol>
+          <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></symbol>
+          <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></symbol>
+          <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /></symbol>
+          <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="m17 8-5-5-5 5" /><path d="M12 3v12" /></symbol>
+          <symbol id="i-flag" viewBox="0 0 24 24"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" /><path d="M4 22v-7" /></symbol>
+          <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="14" height="14" rx="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
+          <symbol id="i-open" viewBox="0 0 24 24"><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></symbol>
+          <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18" /><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></symbol>
+          <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14" /><path d="M12 5v14" /></symbol>
+          <symbol id="i-calendar" viewBox="0 0 24 24"><path d="M8 2v4" /><path d="M16 2v4" /><rect x="3" y="4" width="18" height="18" rx="2" /><path d="M3 10h18" /></symbol>
+          <symbol id="i-user-plus" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M19 8v6" /><path d="M22 11h-6" /></symbol>
+          <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /><path d="M12 8v4" /><path d="M12 16h.01" /></symbol>
+          <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2" /><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" /></symbol>
+          <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></symbol>
+          <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3" /><path d="M3 5v14a9 3 0 0 0 18 0V5" /><path d="M3 12a9 3 0 0 0 18 0" /></symbol>
+        </g>
+      </defs>
+    </svg>
+
+    <div class="app">
+      <aside class="side">
+        <a class="brand" href="/" aria-label="Casla — Trợ lý nội bộ">
+          <svg class="logo" viewBox="4 6 294 91" role="img" aria-hidden="true"><use href="#casla-logo" /></svg>
+          <span class="brand-sub">Trợ lý nội bộ</span>
+        </a>
+
+        <nav class="nav" aria-label="Điều hướng chính">
+          <button type="button" class="tab active" data-view="chat" aria-current="page">
+            <svg class="icon" aria-hidden="true"><use href="#i-chat" /></svg>
+            <span class="tab-label">Hỏi đáp</span>
+          </button>
+          <button type="button" class="tab" data-view="forms">
+            <svg class="icon" aria-hidden="true"><use href="#i-forms" /></svg>
+            <span class="tab-label">Biểu mẫu <span class="wide">&amp; tệp</span></span>
+          </button>
+          <button type="button" class="tab" data-view="announcements">
+            <svg class="icon" aria-hidden="true"><use href="#i-megaphone" /></svg>
+            <span class="tab-label">Thông báo</span>
+          </button>
+          <button type="button" class="tab" data-view="documents">
+            <svg class="icon" aria-hidden="true"><use href="#i-book" /></svg>
+            <span class="tab-label">Tài liệu <span class="wide">công ty</span></span>
+          </button>
+          <button type="button" class="tab" data-view="admin" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-sliders" /></svg>
+            <span class="tab-label">Quản trị</span>
+          </button>
+        </nav>
+
+        <div class="side-foot">
+          <button type="button" class="side-btn" id="theme-btn">
+            <svg class="icon" aria-hidden="true"><use href="#i-moon" /></svg>
+            <span>Giao diện tối</span>
+          </button>
+          <button type="button" class="side-btn account" id="auth-btn" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-login" /></svg>
+            <span class="who"><span class="who-name">Đăng nhập</span><span class="who-role"></span></span>
+          </button>
+        </div>
+      </aside>
+
+      <main id="main" tabindex="-1">
+        <!-- Hỏi đáp -->
+        <section class="view active" id="view-chat" aria-label="Hỏi đáp">
+          <div class="chat-scroll" id="chat-scroll">
+            <div class="chat-inner" id="messages">
+              <div class="empty" id="chat-empty">
+                <svg class="spark" aria-hidden="true"><use href="#casla-spark" /></svg>
+                <h1>Bạn cần tìm gì hôm nay?</h1>
+                <p>Hỏi về thông báo trong nhóm WhatsApp, quy định, quy trình hoặc biểu mẫu của Casla. Mỗi câu trả lời đều kèm nguồn để bạn kiểm tra lại.</p>
+                <div class="suggest">
+                  <div class="suggest-label" id="suggest-label">Thử hỏi</div>
+                  <div class="suggestions" id="suggestions" role="group" aria-labelledby="suggest-label">
+                    <button type="button"><svg class="icon" aria-hidden="true"><use href="#i-megaphone" /></svg><span>Có thông báo gì mới nhất?</span></button>
+                    <button type="button"><svg class="icon" aria-hidden="true"><use href="#i-forms" /></svg><span>Tìm giúp mình mẫu đơn xin nghỉ phép</span></button>
+                    <button type="button"><svg class="icon" aria-hidden="true"><use href="#i-user-plus" /></svg><span>Người mới cần làm những thủ tục gì?</span></button>
+                    <button type="button"><svg class="icon" aria-hidden="true"><use href="#i-calendar" /></svg><span>Hạn nộp các biểu mẫu sắp tới là khi nào?</span></button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <form class="composer" id="composer">
+            <div class="composer-inner">
+              <div class="input-box">
+                <label class="sr-only" for="input">Câu hỏi của bạn</label>
+                <textarea id="input" rows="1" maxlength="2000" placeholder="Hỏi về thông báo, quy định, biểu mẫu…"></textarea>
+                <div class="input-foot">
+                  <div class="scope" role="radiogroup" aria-label="Phạm vi tìm">
+                    <button type="button" class="chip active" role="radio" aria-checked="true" data-scope="all">Tất cả</button>
+                    <button type="button" class="chip" role="radio" aria-checked="false" data-scope="announcement">Thông báo</button>
+                    <button type="button" class="chip" role="radio" aria-checked="false" data-scope="document">Tài liệu</button>
+                  </div>
+                  <button type="button" class="link-btn" id="new-chat" hidden>
+                    <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
+                    <span>Cuộc trò chuyện mới</span>
+                  </button>
+                  <button type="submit" class="send" id="send" aria-label="Gửi câu hỏi">
+                    <svg class="icon" aria-hidden="true"><use href="#i-arrow-up" /></svg>
+                  </button>
+                </div>
+              </div>
+              <p class="composer-hint">Enter để gửi · Shift + Enter để xuống dòng</p>
+            </div>
+          </form>
+        </section>
+
+        <!-- Biểu mẫu & tệp -->
+        <section class="view" id="view-forms" aria-label="Biểu mẫu và tệp">
+          <div class="page">
+            <div class="page-head">
+              <h2>Biểu mẫu &amp; tệp</h2>
+              <p>Mọi link và tệp đã xuất hiện trong thông báo và tài liệu. Không cần kéo lại tin nhắn cũ.</p>
+            </div>
+            <div class="toolbar">
+              <label class="search">
+                <span class="sr-only">Tìm biểu mẫu, tệp</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+                <input type="search" id="forms-q" placeholder="Tìm theo tên, ví dụ: nghỉ phép, công tác, bảo hiểm…" />
+              </label>
+              <label class="check"><input type="checkbox" id="forms-only" checked /> <span>Chỉ biểu mẫu</span></label>
+            </div>
+            <div class="list" id="forms-list"></div>
+          </div>
+        </section>
+
+        <!-- Thông báo -->
+        <section class="view" id="view-announcements" aria-label="Thông báo">
+          <div class="page">
+            <div class="page-head">
+              <h2>Thông báo gần đây</h2>
+              <p>Lấy tự động từ nhóm thông báo WhatsApp, mới nhất ở trên.</p>
+            </div>
+            <div class="list" id="announcements-list"></div>
+          </div>
+        </section>
+
+        <!-- Tài liệu -->
+        <section class="view" id="view-documents" aria-label="Tài liệu công ty">
+          <div class="page">
+            <div class="page-head">
+              <h2>Tài liệu công ty</h2>
+              <p>Quy định, quy trình và hướng dẫn mà trợ lý dùng để trả lời.</p>
+            </div>
+            <div class="upload" id="upload-box" hidden>
+              <input type="file" id="upload-input" multiple accept=".pdf,.docx,.txt,.md,.csv,.html" hidden />
+              <span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-upload" /></svg></span>
+              <div class="upload-text">
+                <span class="upload-title">Kéo thả tài liệu vào đây</span>
+                <span class="muted small">PDF, DOCX, TXT, MD · tối đa 30MB mỗi tệp</span>
+              </div>
+              <div class="upload-actions">
+                <label>
+                  <span class="sr-only">Lưu tài liệu vào phòng ban</span>
+                  <select id="upload-dept"></select>
+                </label>
+                <button type="button" class="btn primary" id="upload-btn">Chọn tệp</button>
+              </div>
+              <p class="upload-status muted small" id="upload-status" role="status"></p>
+            </div>
+            <div class="list" id="documents-list"></div>
+          </div>
+        </section>
+
+        <!-- Quản trị -->
+        <!-- Nội dung do admin.js vẽ vào .page mỗi khi tab này được mở. -->
+        <section class="view" id="view-admin" aria-label="Quản trị">
+          <div class="page">
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Đăng nhập -->
+    <dialog id="login-dialog" aria-labelledby="login-title">
+      <form method="dialog" id="login-form">
+        <svg class="logo dialog-logo" viewBox="4 6 294 91" aria-hidden="true"><use href="#casla-logo" /></svg>
+        <h3 id="login-title">Đăng nhập</h3>
+        <p class="muted" id="login-hint">Trang này chỉ dành cho nội bộ công ty.</p>
+        <label>
+          <span>Tên đăng nhập</span>
+          <input type="text" id="login-username" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+        </label>
+        <label>
+          <span>Mật khẩu</span>
+          <input type="password" id="login-password" autocomplete="current-password" required aria-describedby="login-error" />
+        </label>
+        <p class="error" id="login-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="login-cancel" hidden>Huỷ</button>
+          <button type="submit" class="btn primary" id="login-submit">Đăng nhập</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Tài khoản -->
+    <dialog id="account-dialog" aria-labelledby="account-name">
+      <form method="dialog" id="account-form">
+        <h3 id="account-name"></h3>
+        <p class="muted" id="account-meta"></p>
+        <h4 class="dialog-sub">Đổi mật khẩu</h4>
+        <label>
+          <span>Mật khẩu hiện tại</span>
+          <input type="password" id="pw-current" autocomplete="current-password" required />
+        </label>
+        <label>
+          <span>Mật khẩu mới</span>
+          <input type="password" id="pw-next" autocomplete="new-password" minlength="8" required aria-describedby="pw-hint account-error" />
+          <span class="hint" id="pw-hint">Ít nhất 8 ký tự. Các thiết bị khác đang đăng nhập sẽ bị đăng xuất.</span>
+        </label>
+        <p class="error" id="account-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost lead" id="account-logout">
+            <svg class="icon" aria-hidden="true"><use href="#i-logout" /></svg>
+            Đăng xuất
+          </button>
+          <button type="button" class="btn" id="account-close">Đóng</button>
+          <button type="submit" class="btn primary" id="account-submit">Đổi mật khẩu</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Báo lỗi -->
+    <dialog id="report-dialog" aria-labelledby="report-title">
+      <form method="dialog" id="report-form">
+        <h3 id="report-title">Báo lỗi biểu mẫu</h3>
+        <p class="muted" id="report-target"></p>
+        <label id="report-item-label" hidden>
+          <span>Mục bị lỗi</span>
+          <select id="report-item"></select>
+        </label>
+        <label>
+          <span>Lỗi bạn gặp</span>
+          <textarea id="report-desc" rows="3" maxlength="500" placeholder="Ví dụ: link báo không có quyền truy cập, form đã đóng, tệp không mở được…" required aria-describedby="report-error"></textarea>
+        </label>
+        <label id="report-name-label">
+          <span>Tên của bạn <span class="optional">(không bắt buộc)</span></span>
+          <input type="text" id="report-name" maxlength="80" autocomplete="name" aria-describedby="report-name-hint" />
+          <span class="hint" id="report-name-hint">Để người phụ trách liên hệ lại khi cần.</span>
+        </label>
+        <p class="note">Báo lỗi sẽ được gửi qua WhatsApp tới người đã đăng thông báo.</p>
+        <p class="error" id="report-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="report-cancel">Huỷ</button>
+          <button type="submit" class="btn primary" id="report-submit">Gửi báo lỗi</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Xác nhận thao tác không hoàn tác được -->
+    <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+      <form method="dialog">
+        <h3 id="confirm-title"></h3>
+        <p class="muted" id="confirm-text"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="confirm-cancel">Huỷ</button>
+          <button type="submit" class="btn danger" id="confirm-ok" value="ok">Xoá</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    <script src="/app.js" type="module"></script>
+    <script src="/admin.js" type="module"></script>
+  </body>
+</html>

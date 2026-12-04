@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="33.4 -7 116 116">
+  <!-- Chữ A và ngôi sao bốn cánh trong logo Casla, trên nền xanh navy của thương hiệu. -->
+  <rect x="33.4" y="-7" width="116" height="116" rx="26" fill="#243B74"/>
+  <g fill="#C39D56">
+    <polygon points="71.8,93 91.4,59.1 110.9,93 121.6,93 91.4,40.6 61.2,93"/>
+    <path d="M91.4,38.1c1.2-7.7,4.6-12.1,11.3-14.5C96.1,21.1,92.6,16.7,91.4,9c-1.2,7.6-4.7,12.1-11.5,14.5C86.7,25.9,90.3,30.5,91.4,38.1z"/>
+  </g>
+</svg>

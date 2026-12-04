@@ -1,0 +1,40 @@
+{
+  "name": "chatbot-rag",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Chatbot RAG: nghe nhóm thông báo WhatsApp + tài liệu công ty, hỏi đáp trên web",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.ts",
+    "dev": "node --env-file-if-exists=.env --watch src/index.ts",
+    "ingest-docs": "node --env-file-if-exists=.env src/cli/ingest-docs.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "test:e2e": "node --env-file-if-exists=.env --test test/e2e/*.e2e.ts",
+    "seed-demo": "node --env-file-if-exists=.env src/cli/seed-demo.ts",
+    "reset-admin": "node --env-file-if-exists=.env src/cli/reset-admin.ts"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.1.5",
+    "@fastify/multipart": "^10.1.9",
+    "@fastify/static": "^11.0.0",
+    "@huggingface/transformers": "^4.3.2",
+    "baileys": "^7.0.1",
+    "fastify": "^5.12.8",
+    "mammoth": "^1.13.0",
+    "openai": "^7.69.0",
+    "pino": "^10.4.0",
+    "qrcode": "^1.5.4",
+    "qrcode-terminal": "^0.12.0",
+    "unpdf": "^2.2.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/qrcode": "^1.5.6",
+    "@types/qrcode-terminal": "^0.12.2",
+    "typescript": "^7.0.2"
+  }
+}
