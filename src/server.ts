@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import fastifyCookie from '@fastify/cookie';
@@ -8,20 +7,25 @@ import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import QRCode from 'qrcode';
 import {
   AccountError,
+  SESSION_TTL_SECONDS,
   authenticateApiKey,
   canManageDepartment,
   changeOwnPassword,
   createApiKey,
   createDepartment,
+  createSession,
   createUser,
   deleteDepartment,
+  deleteSession,
   deleteUser,
   departmentDir,
+  dropUserSessions,
   ensureBootstrapAdmin,
   getDepartment,
-  getUser,
+  getSessionUser,
   guestAccessEnabled,
   listApiKeys,
+  listDepartmentNames,
   listDepartments,
   listUsers,
   renameDepartment,
@@ -35,7 +39,7 @@ import {
   type User,
 } from './accounts.ts';
 import { config } from './config.ts';
-import { isSupportedDocument, scanDocs } from './ingest.ts';
+import { documentId, isSupportedDocument, scanDocs } from './ingest.ts';
 import { answer, toSourceView, type ChatTurn } from './rag.ts';
 import { submitReport } from './reports.ts';
 import {
@@ -45,7 +49,9 @@ import {
   getSources,
   listReports,
   listResources,
-  listSources,
+  listSourcePreviews,
+  moveDocumentSource,
+  pingDb,
   removeSource,
   search,
   setSourceDepartment,
@@ -61,15 +67,13 @@ export const bootstrap = ensureBootstrapAdmin();
 
 // ── Phiên đăng nhập và danh tính ─────────────────────────────────────
 
-interface Session {
-  userId: number;
-  createdAt: number;
-}
-const sessions = new Map<string, Session>();
-const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
-
-function dropSessionsOf(userId: number, exceptSid?: string): void {
-  for (const [sid, session] of sessions) if (session.userId === userId && sid !== exceptSid) sessions.delete(sid);
+function cookieOptions(req: FastifyRequest) {
+  return {
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    path: '/',
+    secure: config.web.cookieSecure ?? req.protocol === 'https',
+  };
 }
 
 /** Người đang gọi: tài khoản (qua phiên web hoặc API key) hoặc khách. */
@@ -89,12 +93,10 @@ function viewerOf(req: FastifyRequest): Viewer {
     return { user: found?.user ?? null, via: 'api-key', invalidKey: !found, visibility: visibilityFor(found?.user ?? null) };
   }
   const sid = req.cookies.sid;
-  const session = sid ? sessions.get(sid) : undefined;
-  if (session) {
+  if (sid) {
     // Đọc lại tài khoản ở mỗi yêu cầu: khoá tài khoản hay đổi vai trò có hiệu lực ngay.
-    const user = Date.now() - session.createdAt > SESSION_TTL_MS ? undefined : getUser(session.userId);
-    if (user?.active) return { user, via: 'session', invalidKey: false, visibility: visibilityFor(user) };
-    sessions.delete(sid!);
+    const user = getSessionUser(sid);
+    if (user) return { user, via: 'session', invalidKey: false, visibility: visibilityFor(user) };
   }
   return { user: null, via: 'guest', invalidKey: false, visibility: [] };
 }
@@ -136,11 +138,20 @@ function publicUser(user: User) {
   };
 }
 
-/** Giới hạn tần suất đơn giản (trong RAM). */
+/** Giới hạn tần suất đơn giản (trong RAM), tự dọn mục hết hạn định kỳ. */
 function rateLimiter(max: number, windowMs: number) {
   const hits = new Map<string, number[]>();
+  let lastSweep = Date.now();
   return (key: string): boolean => {
     const now = Date.now();
+    if (now - lastSweep >= windowMs) {
+      lastSweep = now;
+      for (const [k, times] of hits) {
+        const alive = times.filter((t) => now - t < windowMs);
+        if (alive.length === 0) hits.delete(k);
+        else hits.set(k, alive);
+      }
+    }
     const recent = (hits.get(key) ?? []).filter((t) => now - t < windowMs);
     if (recent.length >= max) {
       hits.set(key, recent);
@@ -151,9 +162,40 @@ function rateLimiter(max: number, windowMs: number) {
     return true;
   };
 }
+/**
+ * Đếm lần THẤT BẠI (đăng nhập sai, nhập sai mật khẩu hiện tại) theo khoá trong một cửa sổ thời gian.
+ * Lần thành công không bị tính, nên cả văn phòng đăng nhập sau một NAT/proxy không tự khoá lẫn nhau.
+ */
+function failureCounter(max: number, windowMs: number) {
+  const fails = new Map<string, number[]>();
+  let lastSweep = Date.now();
+  const recent = (key: string, now: number) => (fails.get(key) ?? []).filter((t) => now - t < windowMs);
+  return {
+    blocked(key: string): boolean {
+      const now = Date.now();
+      if (now - lastSweep >= windowMs) {
+        lastSweep = now;
+        for (const k of fails.keys()) if (recent(k, now).length === 0) fails.delete(k);
+      }
+      return recent(key, now).length >= max;
+    },
+    fail(key: string): void {
+      const now = Date.now();
+      fails.set(key, [...recent(key, now), now]);
+    },
+    reset(key: string): void {
+      fails.delete(key);
+    },
+  };
+}
+
 const chatLimit = rateLimiter(config.chatPerMinute, 60_000);
+/** Tìm kiếm không gọi LLM nhưng vẫn tốn CPU (quét vector + FTS) trên luồng chính, nên cũng phải có trần. */
+const searchLimit = rateLimiter(config.chatPerMinute * 3, 60_000);
 const reportLimit = rateLimiter(5, 10 * 60_000);
-const loginLimit = rateLimiter(config.loginPer10Min, 10 * 60_000);
+/** Sai quá `loginPer10Min` lần cho một tên đăng nhập, hoặc gấp 10 lần thế từ một IP, thì phải đợi. */
+const loginFailsByUser = failureCounter(config.loginPer10Min, 10 * 60_000);
+const loginFailsByIp = failureCounter(config.loginPer10Min * 10, 10 * 60_000);
 const limitKey = (req: FastifyRequest, viewer: Viewer) => (viewer.user ? `u${viewer.user.id}` : `ip${req.ip}`);
 
 function parseScope(value: unknown): Scope {
@@ -176,8 +218,30 @@ function parseDepartmentId(value: unknown): number | null {
   return id;
 }
 
+/** Loại tệp được mở thẳng trong trình duyệt (không chạy được script); còn lại luôn tải về. */
+const INLINE_MIME = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf']);
+
+/** Kiểm tra đường dẫn thật (giải quyết symlink) phải nằm trong một trong các thư mục cho phép. */
+function resolveWithin(filePath: string, ...allowedDirs: string[]): string | null {
+  try {
+    const target = fs.realpathSync(filePath);
+    for (const dir of allowedDirs) {
+      if (!fs.existsSync(dir)) continue;
+      const root = fs.realpathSync(dir);
+      if (target === root || target.startsWith(root + path.sep)) return target;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function buildServer() {
-  const app = Fastify({ logger: false, bodyLimit: 1024 * 1024 });
+  const app = Fastify({
+    logger: config.logLevel ? { level: config.logLevel } : false,
+    bodyLimit: 1024 * 1024,
+    trustProxy: config.trustProxy,
+  });
   await app.register(fastifyCookie);
   await app.register(fastifyMultipart, { limits: { fileSize: 30 * 1024 * 1024, files: 10 } });
   await app.register(fastifyStatic, { root: config.publicDir, index: 'index.html' });
@@ -198,13 +262,23 @@ export async function buildServer() {
     app.route({ method, url: `/api/v1${route}`, handler });
   };
 
+  /** Cho load balancer / giám sát: không cần đăng nhập, không lộ số liệu, chỉ báo CSDL còn đọc được. */
+  app.get('/healthz', async (_req, reply) => {
+    try {
+      pingDb();
+      return { ok: true };
+    } catch {
+      return reply.code(503).send({ ok: false });
+    }
+  });
+
   // ── Phiên đăng nhập ────────────────────────────────────────────────
   const sessionInfo = (viewer: Viewer) => ({
     user: viewer.user ? publicUser(viewer.user) : null,
     canRead: canRead(viewer),
     guestAccess: guestAccessEnabled(),
     // Tên các phòng ban người này được thấy, để giao diện gắn nhãn cho dữ liệu.
-    departments: listDepartments()
+    departments: listDepartmentNames()
       .filter((d) => viewer.visibility === 'all' || viewer.visibility.includes(d.id))
       .map((d) => ({ id: d.id, name: d.name })),
   });
@@ -217,19 +291,28 @@ export async function buildServer() {
   });
 
   app.post('/api/login', async (req, reply) => {
-    if (!loginLimit(req.ip)) return reply.code(429).send({ error: 'Thử quá nhiều lần, vui lòng đợi ít phút' });
     const body = (req.body ?? {}) as { username?: unknown; password?: unknown };
-    const user = verifyLogin(String(body.username ?? ''), String(body.password ?? ''));
-    if (!user) return reply.code(401).send({ error: 'Tên đăng nhập hoặc mật khẩu không đúng' });
-    const sid = crypto.randomBytes(24).toString('hex');
-    sessions.set(sid, { userId: user.id, createdAt: Date.now() });
-    reply.setCookie('sid', sid, { httpOnly: true, sameSite: 'lax', path: '/', maxAge: SESSION_TTL_MS / 1000 });
+    const username = String(body.username ?? '');
+    const userKey = username.trim().toLowerCase().slice(0, 100);
+    const ipKey = req.ip;
+    if (loginFailsByUser.blocked(userKey) || loginFailsByIp.blocked(ipKey)) {
+      return reply.code(429).send({ error: 'Thử quá nhiều lần, vui lòng đợi ít phút' });
+    }
+    const user = verifyLogin(username, String(body.password ?? ''));
+    if (!user) {
+      loginFailsByUser.fail(userKey);
+      loginFailsByIp.fail(ipKey);
+      return reply.code(401).send({ error: 'Tên đăng nhập hoặc mật khẩu không đúng' });
+    }
+    loginFailsByUser.reset(userKey);
+    const sid = createSession(user.id);
+    reply.setCookie('sid', sid, { ...cookieOptions(req), maxAge: SESSION_TTL_SECONDS });
     return sessionInfo({ user, via: 'session', invalidKey: false, visibility: visibilityFor(user) });
   });
 
   app.post('/api/logout', async (req, reply) => {
-    if (req.cookies.sid) sessions.delete(req.cookies.sid);
-    reply.clearCookie('sid', { path: '/' });
+    if (req.cookies.sid) deleteSession(req.cookies.sid);
+    reply.clearCookie('sid', cookieOptions(req));
     return { ok: true };
   });
 
@@ -238,8 +321,16 @@ export async function buildServer() {
     if (!viewer) return;
     if (viewer.via !== 'session') return reply.code(403).send({ error: 'Chỉ đổi mật khẩu được khi đăng nhập trên web' });
     const body = (req.body ?? {}) as { current?: unknown; next?: unknown };
-    changeOwnPassword(viewer.user.id, String(body.current ?? ''), String(body.next ?? ''));
-    dropSessionsOf(viewer.user.id, req.cookies.sid);
+    // Phiên bị chiếm không được dò mật khẩu hiện tại không giới hạn để đổi mật khẩu, giữ quyền lâu dài.
+    const failKey = `pw${viewer.user.id}`;
+    if (loginFailsByUser.blocked(failKey)) return reply.code(429).send({ error: 'Thử quá nhiều lần, vui lòng đợi ít phút' });
+    try {
+      changeOwnPassword(viewer.user.id, String(body.current ?? ''), String(body.next ?? ''));
+    } catch (err) {
+      loginFailsByUser.fail(failKey);
+      throw err;
+    }
+    dropUserSessions(viewer.user.id, req.cookies.sid);
     return { ok: true };
   });
 
@@ -268,6 +359,8 @@ export async function buildServer() {
       'X-Accel-Buffering': 'no',
     });
     const send = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    // Dòng chú thích giữ kết nối: proxy (Nginx mặc định 60 giây) không cắt luồng trong lúc chờ tìm kiếm/LLM.
+    const keepAlive = setInterval(() => res.write(': ping\n\n'), 15_000);
 
     try {
       for await (const part of answer(message, history, parseScope(body.scope), abort.signal, viewer.visibility)) {
@@ -281,6 +374,7 @@ export async function buildServer() {
         send('error', { error: 'Không gọi được mô hình AI. Kiểm tra 9router/LLM đang chạy rồi thử lại.' });
       }
     } finally {
+      clearInterval(keepAlive);
       res.end();
     }
   });
@@ -313,6 +407,7 @@ export async function buildServer() {
   app.get('/api/v1/search', async (req, reply) => {
     const viewer = requireRead(req, reply);
     if (!viewer) return;
+    if (!searchLimit(limitKey(req, viewer))) return reply.code(429).send({ error: 'Vượt giới hạn số lần tìm mỗi phút' });
     const { q = '', scope, limit = '8' } = req.query as { q?: string; scope?: string; limit?: string };
     const query = q.trim().slice(0, 500);
     if (!query) return reply.code(400).send({ error: 'Thiếu tham số "q"' });
@@ -344,7 +439,7 @@ export async function buildServer() {
     const viewer = requireRead(req, reply);
     if (!viewer) return;
     const { limit = '30', offset = '0' } = req.query as { limit?: string; offset?: string };
-    const rows = listSources('announcement', Math.min(Number(limit) || 30, 100), Math.max(Number(offset) || 0, 0), viewer.visibility);
+    const rows = listSourcePreviews('announcement', Math.min(Number(limit) || 30, 100), Math.max(Number(offset) || 0, 0), viewer.visibility);
     const resources = getResources(rows.map((r) => r.id));
     return rows.map((row, i) => ({ ...toSourceView(row, i + 1, resources.get(row.id) ?? []), body: row.body }));
   });
@@ -352,7 +447,8 @@ export async function buildServer() {
   both('GET', '/documents', async (req, reply) => {
     const viewer = requireRead(req, reply);
     if (!viewer) return;
-    const rows = listSources('document', 500, 0, viewer.visibility);
+    const { limit = '500', offset = '0' } = req.query as { limit?: string; offset?: string };
+    const rows = listSourcePreviews('document', Math.min(Number(limit) || 500, 500), Math.max(Number(offset) || 0, 0), viewer.visibility);
     const resources = getResources(rows.map((r) => r.id));
     return rows.map((row, i) => ({
       ...toSourceView(row, i + 1, resources.get(row.id) ?? []),
@@ -389,16 +485,19 @@ export async function buildServer() {
     if (!source || source.deleted || !source.file_path || !canSee(source, viewer.visibility)) {
       return reply.code(404).send({ error: 'Không có tệp' });
     }
-    const resolved = path.resolve(source.file_path);
-    const allowed = [config.mediaDir, config.docsDir].some((dir) => resolved.startsWith(path.resolve(dir) + path.sep));
-    if (!allowed || !fs.existsSync(resolved)) return reply.code(404).send({ error: 'Không có tệp' });
+    const resolved = resolveWithin(source.file_path, config.mediaDir, config.docsDir);
+    if (!resolved) return reply.code(404).send({ error: 'Không có tệp' });
 
     const name = source.file_name ?? path.basename(resolved);
-    const inline = Boolean(source.file_mime?.startsWith('image/')) || source.file_mime === 'application/pdf';
+    // Chỉ mở ngay trong trình duyệt các loại không chạy được mã. SVG, HTML… (mime lấy từ tin WhatsApp, ai trong
+    // nhóm cũng gửi được) mà mở inline cùng origin là chạy được script với phiên của người xem.
+    const mime = (source.file_mime ?? '').split(';')[0]!.trim().toLowerCase();
+    const inline = INLINE_MIME.has(mime);
     reply
       .header('Content-Type', source.file_mime ?? 'application/octet-stream')
       .header('X-Content-Type-Options', 'nosniff')
       .header('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(name)}`);
+    if (!inline) reply.header('Content-Security-Policy', "sandbox; default-src 'none'");
     return reply.send(fs.createReadStream(resolved));
   });
 
@@ -479,8 +578,8 @@ export async function buildServer() {
     if (!canManageDepartment(viewer.user, source.department_id)) {
       return reply.code(403).send({ error: 'Bạn chỉ được xoá tài liệu của phòng ban mình quản lý' });
     }
-    const resolved = path.resolve(source.file_path ?? '');
-    if (resolved.startsWith(path.resolve(config.docsDir) + path.sep)) await fs.promises.rm(resolved, { force: true });
+    const resolved = source.file_path ? resolveWithin(source.file_path, config.docsDir) : null;
+    if (resolved) await fs.promises.rm(resolved, { force: true });
     removeSource(source.id);
     return { ok: true };
   });
@@ -543,15 +642,15 @@ export async function buildServer() {
     const source = getSource((req.params as { id: string }).id);
     if (!source || source.deleted) return reply.code(404).send({ error: 'Không tìm thấy nguồn' });
     const departmentId = parseDepartmentId((req.body as { departmentId?: unknown } | null)?.departmentId);
-    if (source.department_id === departmentId) return { ok: true, departmentId };
+    if (source.department_id === departmentId) return { ok: true, id: source.id, departmentId };
 
     if (source.kind === 'announcement') {
       setSourceDepartment(source.id, departmentId);
-      return { ok: true, departmentId };
+      return { ok: true, id: source.id, departmentId };
     }
     // Tài liệu: phòng ban do thư mục quyết định, nên chuyển tệp sang thư mục của phòng ban mới.
-    const from = path.resolve(source.file_path ?? '');
-    if (!from.startsWith(path.resolve(config.docsDir) + path.sep) || !fs.existsSync(from)) {
+    const from = source.file_path ? resolveWithin(source.file_path, config.docsDir) : null;
+    if (!from) {
       return reply.code(409).send({ error: 'Không tìm thấy tệp gốc của tài liệu' });
     }
     const dir = departmentId === null ? config.docsDir : departmentDir(getDepartment(departmentId)!);
@@ -559,8 +658,11 @@ export async function buildServer() {
     if (fs.existsSync(to)) return reply.code(409).send({ error: 'Phòng ban đích đã có tệp cùng tên' });
     await fs.promises.mkdir(dir, { recursive: true });
     await fs.promises.rename(from, to);
-    await scanDocs();
-    return { ok: true, departmentId };
+    const relative = path.relative(config.docsDir, to);
+    const newId = documentId(relative);
+    const newRelativeUrl = relative.split(path.sep).join('/');
+    moveDocumentSource(source.id, newId, to, newRelativeUrl, departmentId);
+    return { ok: true, id: newId, departmentId };
   });
 
   // Phòng ban
@@ -609,7 +711,7 @@ export async function buildServer() {
       password: body.password,
     });
     // Đổi mật khẩu hoặc khoá tài khoản thì các phiên đang mở của người đó mất hiệu lực.
-    if (body.password || body.active === false) dropSessionsOf(id, id === viewer.user.id ? req.cookies.sid : undefined);
+    if (body.password || body.active === false) dropUserSessions(id, id === viewer.user.id ? req.cookies.sid : undefined);
     return publicUser(user);
   });
   app.delete('/api/admin/users/:id', async (req, reply) => {
@@ -618,7 +720,7 @@ export async function buildServer() {
     const id = Number((req.params as { id: string }).id);
     if (id === viewer.user.id) return reply.code(400).send({ error: 'Không thể tự xoá tài khoản đang đăng nhập' });
     deleteUser(id);
-    dropSessionsOf(id);
+    dropUserSessions(id);
     return { ok: true };
   });
 

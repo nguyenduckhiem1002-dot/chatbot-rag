@@ -17,6 +17,7 @@ import {
   setDocSkip,
   setSourceDepartment,
   touchSourceFile,
+  UNCLASSIFIED_DEPARTMENT,
   type DocumentIndexRow,
   type ResourceInput,
 } from './store.ts';
@@ -32,6 +33,16 @@ import {
 } from './text.ts';
 
 const MAX_EXTRACTED_CHARS = 400_000;
+
+/** Cắt văn bản trích ở MAX_EXTRACTED_CHARS, kèm cảnh báo để người vận hành biết phần đuôi không vào chỉ mục. */
+function capExtracted(text: string, label: string): string {
+  if (text.length <= MAX_EXTRACTED_CHARS) return text;
+  console.warn(
+    `[docs] ${label}: dài ${text.length.toLocaleString('vi-VN')} ký tự, chỉ đánh chỉ mục ${MAX_EXTRACTED_CHARS.toLocaleString('vi-VN')} ký tự đầu. ` +
+      'Tách tệp thành nhiều phần nếu cần tìm được phần sau.',
+  );
+  return text.slice(0, MAX_EXTRACTED_CHARS);
+}
 
 function kickEmbedding(): void {
   embedPending().catch((err) => console.error('[embedding] lỗi, sẽ thử lại sau:', (err as Error).message));
@@ -98,7 +109,7 @@ export async function ingestAnnouncement(input: AnnouncementInput): Promise<stri
       kind: 'announcement',
       title: truncate(firstLine(text) || fileName || `Thông báo ngày ${formatDate(input.ts)}`, 120),
       body: text,
-      extracted: extracted.slice(0, MAX_EXTRACTED_CHARS),
+      extracted: capExtracted(extracted, fileName ?? id),
       senderJid: input.senderJid,
       senderName: input.senderName,
       ts: input.ts,
@@ -158,10 +169,10 @@ export function revokeAnnouncement(messageId: string): boolean {
 export const documentId = (relativePath: string) => `doc:${relativePath.split(path.sep).join('/')}`;
 
 /** Liệt kê tệp tài liệu. Thư mục nào không đọc được thì bỏ qua và báo lượt quét không trọn vẹn. */
-function walk(dir: string, out: string[] = [], state = { complete: true }): { files: string[]; complete: boolean } {
+async function walk(dir: string, out: string[] = [], state = { complete: true }): Promise<{ files: string[]; complete: boolean }> {
   let entries: fs.Dirent[];
   try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
   } catch (err) {
     console.error(`[docs] không đọc được thư mục ${dir}:`, (err as Error).message);
     state.complete = false;
@@ -170,7 +181,7 @@ function walk(dir: string, out: string[] = [], state = { complete: true }): { fi
   for (const entry of entries) {
     if (entry.name.startsWith('.') || entry.name.startsWith('~$')) continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) walk(full, out, state);
+    if (entry.isDirectory()) await walk(full, out, state);
     else if (entry.isFile() && DOCUMENT_EXT.has(path.extname(entry.name).toLowerCase())) out.push(full);
   }
   return { files: out, complete: state.complete };
@@ -188,11 +199,24 @@ function newScanState(): ScanState {
   return { known: listDocumentIndex(), skips: listDocSkips(), departments: new Map() };
 }
 
+/** Thư mục đã cảnh báo "chưa phân loại" trong tiến trình này, để không lặp lại mỗi lượt quét. */
+const warnedUnclassified = new Set<string>();
+
 /** Phòng ban của tài liệu do thư mục con quyết định; tra một lần cho mỗi thư mục trong một lượt quét. */
 function departmentFor(relative: string, state: ScanState): number | null {
   const top = relative.split(/[\\/]/, 1)[0]!;
   if (top === relative) return null;
-  if (!state.departments.has(top)) state.departments.set(top, departmentIdForDocPath(relative));
+  if (!state.departments.has(top)) {
+    const departmentId = departmentIdForDocPath(relative);
+    state.departments.set(top, departmentId);
+    if (departmentId === UNCLASSIFIED_DEPARTMENT && !warnedUnclassified.has(top)) {
+      warnedUnclassified.add(top);
+      console.warn(
+        `[docs] thư mục "${top}" không trùng phòng ban nào: tài liệu trong đó CHƯA PHÂN LOẠI, chỉ quản trị viên thấy. ` +
+          `Tạo phòng ban có tên thư mục là "${top}", chuyển tệp ra thư mục gốc (dùng chung), hoặc đặt DOCS_UNMATCHED_FOLDERS=shared.`,
+      );
+    }
+  }
   return state.departments.get(top)!;
 }
 
@@ -216,6 +240,16 @@ export async function ingestDocumentFile(absPath: string, state: ScanState = new
   }
   const sig = `${size}:${mtime}`;
   if (state.skips.get(id) === sig) return 'empty';
+  const skip = (why: string) => {
+    setDocSkip(id, sig);
+    state.skips.set(id, sig);
+    console.warn(`[docs] ${relative}: ${why}. Bỏ qua cho tới khi tệp được sửa.`);
+  };
+
+  if (size > config.docsMaxFileBytes) {
+    skip(`nặng ${(size / 1024 / 1024).toFixed(0)} MB, vượt giới hạn DOCS_MAX_FILE_MB=${config.docsMaxFileBytes / 1024 / 1024}`);
+    return 'empty';
+  }
 
   const buffer = await fs.promises.readFile(absPath);
   const hash = crypto.createHash('sha1').update(buffer).digest('hex');
@@ -227,11 +261,17 @@ export async function ingestDocumentFile(absPath: string, state: ScanState = new
   }
 
   const fileName = path.basename(absPath);
-  const text = (await extractText(buffer, fileName)).slice(0, MAX_EXTRACTED_CHARS);
+  let extracted: string;
+  try {
+    extracted = await extractText(buffer, fileName);
+  } catch (err) {
+    // Tệp hỏng/khoá mật khẩu: nhớ lại, nếu không mỗi lượt quét (60 giây) lại đọc và phân tích nó lần nữa.
+    skip(`lỗi khi trích chữ (${(err as Error).message})`);
+    return 'empty';
+  }
+  const text = capExtracted(extracted, relative);
   if (!text.trim()) {
-    setDocSkip(id, sig);
-    state.skips.set(id, sig);
-    console.warn(`[docs] ${relative}: không trích được chữ (PDF scan hoặc tệp rỗng?)`);
+    skip('không trích được chữ (PDF scan hoặc tệp rỗng?)');
     return 'empty';
   }
   const title = path.basename(fileName, path.extname(fileName)).replace(/[_]+/g, ' ').trim();
@@ -272,64 +312,91 @@ export interface ScanResult {
 /** Gỡ nhiều hơn ngần này tài liệu VÀ quá nửa chỉ mục trong một lượt thì coi là bất thường. */
 const MASS_REMOVAL_MIN = 20;
 
-let scanning: Promise<ScanResult> | null = null;
+let active: Promise<void> | null = null;
+let pending: {
+  allow: boolean;
+  promise: Promise<ScanResult>;
+  resolve: (r: ScanResult) => void;
+  reject: (e: unknown) => void;
+} | null = null;
+
+async function runScanDocs(opts: { allowMassRemoval: boolean }): Promise<ScanResult> {
+  let added = 0;
+  let removed = 0;
+  let keptMissing = 0;
+  const rootExists = fs.existsSync(config.docsDir);
+  const { files, complete } = rootExists ? await walk(config.docsDir) : { files: [], complete: false };
+  const state = newScanState();
+  const seen = new Set<string>();
+  for (const file of files) {
+    seen.add(documentId(path.relative(config.docsDir, file)));
+    try {
+      if ((await ingestDocumentFile(file, state)) === 'added') {
+        added++;
+        console.log(`[docs] đã nạp ${path.relative(config.docsDir, file)}`);
+      }
+    } catch (err) {
+      console.error(`[docs] lỗi khi nạp ${file}:`, (err as Error).message);
+    }
+  }
+
+  const missing = [...state.known.keys()].filter((id) => !seen.has(id));
+  const massive = missing.length > MASS_REMOVAL_MIN && missing.length * 2 > state.known.size;
+  if (missing.length > 0 && (!complete || (massive && !opts.allowMassRemoval))) {
+    keptMissing = missing.length;
+    const why = !rootExists
+      ? `không thấy thư mục ${config.docsDir}`
+      : !complete
+        ? 'có thư mục con không đọc được'
+        : `quá nửa kho (${missing.length}/${state.known.size} tài liệu) vắng mặt cùng lúc`;
+    console.warn(
+      `[docs] ${why}: GIỮ NGUYÊN ${missing.length} tài liệu trong chỉ mục. ` +
+        'Nếu đúng là đã xoá các tệp này, chạy `npm run ingest-docs -- --prune` hoặc gọi POST /api/admin/rescan.',
+    );
+  } else {
+    for (const id of missing) {
+      removeSource(id);
+      removed++;
+      // Gỡ hàng loạt: nhường event loop định kỳ để câu hỏi đang chờ không bị đứng theo.
+      if (removed % 50 === 0) await new Promise((resolve) => setImmediate(resolve));
+    }
+    // Tệp rỗng đã bị xoá khỏi thư mục thì cũng thôi nhớ.
+    for (const id of state.skips.keys()) if (!seen.has(id)) clearDocSkip(id);
+  }
+  if (added > 0) kickEmbedding();
+  return { added, removed, total: files.length, keptMissing };
+}
 
 /**
  * Đồng bộ thư mục tài liệu với chỉ mục: thêm tệp mới/đã sửa, gỡ tệp đã xoá.
  *
- * Gỡ khỏi chỉ mục là mất luôn vector đã embed, nên chỉ gỡ khi chắc là tệp bị xoá thật:
- * thư mục gốc phải còn đó, mọi thư mục con đều đọc được, và số tệp vắng mặt không bất thường
- * (ổ mạng bị ngắt thường hiện ra đúng như "cả kho biến mất"). `allowMassRemoval` dành cho lệnh
- * quét do người quản trị chủ động chạy sau khi dọn kho thật.
+ * Nếu có lượt quét đang chạy dở thì xếp hàng chạy thêm một lượt kế tiếp thay vì trả về kết quả
+ * cũ (tránh bỏ sót tệp vừa tải lên hoặc bỏ qua `allowMassRemoval`).
  */
 export function scanDocs(opts: { allowMassRemoval?: boolean } = {}): Promise<ScanResult> {
-  scanning ??= (async () => {
-    let added = 0;
-    let removed = 0;
-    let keptMissing = 0;
-    const rootExists = fs.existsSync(config.docsDir);
-    const { files, complete } = rootExists ? walk(config.docsDir) : { files: [], complete: false };
-    const state = newScanState();
-    const seen = new Set<string>();
-    for (const file of files) {
-      seen.add(documentId(path.relative(config.docsDir, file)));
-      try {
-        if ((await ingestDocumentFile(file, state)) === 'added') {
-          added++;
-          console.log(`[docs] đã nạp ${path.relative(config.docsDir, file)}`);
+  const allow = Boolean(opts.allowMassRemoval);
+  if (pending) {
+    if (allow) pending.allow = true;
+    return pending.promise;
+  }
+  const { promise, resolve, reject } = Promise.withResolvers<ScanResult>();
+  pending = { allow, promise, resolve, reject };
+  active ??= (async () => {
+    try {
+      while (pending) {
+        const job = pending;
+        pending = null;
+        try {
+          job.resolve(await runScanDocs({ allowMassRemoval: job.allow }));
+        } catch (err) {
+          job.reject(err);
         }
-      } catch (err) {
-        console.error(`[docs] lỗi khi nạp ${file}:`, (err as Error).message);
       }
+    } finally {
+      active = null;
     }
-
-    const missing = [...state.known.keys()].filter((id) => !seen.has(id));
-    const massive = missing.length > MASS_REMOVAL_MIN && missing.length * 2 > state.known.size;
-    if (missing.length > 0 && (!complete || (massive && !opts.allowMassRemoval))) {
-      keptMissing = missing.length;
-      const why = !rootExists
-        ? `không thấy thư mục ${config.docsDir}`
-        : !complete
-          ? 'có thư mục con không đọc được'
-          : `quá nửa kho (${missing.length}/${state.known.size} tài liệu) vắng mặt cùng lúc`;
-      console.warn(
-        `[docs] ${why}: GIỮ NGUYÊN ${missing.length} tài liệu trong chỉ mục. ` +
-          'Nếu đúng là đã xoá các tệp này, chạy `npm run ingest-docs -- --prune` hoặc gọi POST /api/admin/rescan.',
-      );
-    } else {
-      for (const id of missing) {
-        removeSource(id);
-        removed++;
-      }
-      // Tệp rỗng đã bị xoá khỏi thư mục thì cũng thôi nhớ.
-      for (const id of state.skips.keys()) if (!seen.has(id)) clearDocSkip(id);
-    }
-    if (added > 0) kickEmbedding();
-    return { added, removed, total: files.length, keptMissing };
-  })().finally(() => {
-    scanning = null;
-  });
-  return scanning;
+  })();
+  return promise;
 }
 
 export function isSupportedDocument(fileName: string): boolean {

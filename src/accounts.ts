@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.ts';
-import { kvGet, kvSet, sql, type Visibility } from './store.ts';
+import { UNCLASSIFIED_DEPARTMENT, kvGet, kvSet, sql, type Visibility } from './store.ts';
 import { stripDiacritics } from './text.ts';
 
 /**
@@ -66,6 +66,13 @@ sql.run(`CREATE TABLE IF NOT EXISTS api_keys (
   last_used_at INTEGER,
   revoked INTEGER NOT NULL DEFAULT 0
 )`);
+sql.run(`CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+)`);
+sql.run('CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id)');
 
 // ── Mật khẩu ─────────────────────────────────────────────────────────
 
@@ -173,11 +180,25 @@ export function deleteDepartment(id: number): void {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
-/** Tài liệu nằm trong thư mục con trùng slug của phòng ban nào thì thuộc phòng ban đó; còn lại là dữ liệu chung. */
+/** Chỉ id và tên phòng ban, không đếm thành viên/nguồn: dùng ở /api/session (mỗi lần tải trang). */
+export function listDepartmentNames(): { id: number; name: string }[] {
+  return sql.all<{ id: number; name: string }>('SELECT id, name FROM departments ORDER BY name COLLATE NOCASE');
+}
+
+/**
+ * Phòng ban của một tài liệu theo đường dẫn tương đối trong thư mục tài liệu:
+ * - tệp ở ngay thư mục gốc: dữ liệu chung (null);
+ * - nằm trong thư mục cấp 1 trùng slug của một phòng ban: phòng ban đó;
+ * - nằm trong thư mục cấp 1 khác: "chưa phân loại", chỉ quản trị viên thấy (mặc định), hoặc dữ liệu chung
+ *   nếu đặt DOCS_UNMATCHED_FOLDERS=shared. Mặc định đóng để một thư mục đặt tên tự do (vd "Luong-2026")
+ *   không bao giờ tự thành công khai cho mọi tài khoản và cả khách.
+ */
 export function departmentIdForDocPath(relativePath: string): number | null {
   const parts = relativePath.split(/[\\/]/);
   if (parts.length < 2) return null;
-  return getDepartmentBySlug(parts[0]!)?.id ?? null;
+  const department = getDepartmentBySlug(parts[0]!);
+  if (department) return department.id;
+  return config.docsUnmatchedFolders === 'shared' ? null : UNCLASSIFIED_DEPARTMENT;
 }
 
 // ── Tài khoản ────────────────────────────────────────────────────────
@@ -300,6 +321,7 @@ export function deleteUser(id: number): void {
     throw new AccountError('Phải còn ít nhất một quản trị viên đang hoạt động');
   }
   sql.transaction(() => {
+    sql.run('DELETE FROM sessions WHERE user_id = ?', id);
     sql.run('DELETE FROM api_keys WHERE user_id = ?', id);
     sql.run('DELETE FROM user_departments WHERE user_id = ?', id);
     sql.run('DELETE FROM users WHERE id = ?', id);
@@ -332,10 +354,56 @@ export function canManageDepartment(user: User | null, departmentId: number | nu
   return user.role === 'manager' && departmentId !== null && user.departments.includes(departmentId);
 }
 
-// ── API key ──────────────────────────────────────────────────────────
+// ── Phiên đăng nhập & API key ────────────────────────────────────────
 
+export const SESSION_TTL_SECONDS = 7 * 24 * 3600;
 const KEY_PREFIX = 'crk_';
-const hashKey = (key: string) => crypto.createHash('sha256').update(key).digest('hex');
+const hashToken = (raw: string) => crypto.createHash('sha256').update(raw).digest('hex');
+
+export function createSession(userId: number): string {
+  const ts = now();
+  sql.run('DELETE FROM sessions WHERE expires_at <= ?', ts);
+  const sid = crypto.randomBytes(24).toString('hex');
+  sql.run(
+    'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
+    hashToken(sid),
+    userId,
+    ts,
+    ts + SESSION_TTL_SECONDS,
+  );
+  return sid;
+}
+
+export function getSessionUser(sid: string): User | null {
+  const tokenHash = hashToken(sid);
+  const row = sql.get<{ user_id: number; expires_at: number }>(
+    'SELECT user_id, expires_at FROM sessions WHERE token_hash = ?',
+    tokenHash,
+  );
+  if (!row) return null;
+  if (row.expires_at <= now()) {
+    sql.run('DELETE FROM sessions WHERE token_hash = ?', tokenHash);
+    return null;
+  }
+  const user = getUser(row.user_id);
+  if (!user?.active) {
+    sql.run('DELETE FROM sessions WHERE token_hash = ?', tokenHash);
+    return null;
+  }
+  return user;
+}
+
+export function deleteSession(sid: string): void {
+  sql.run('DELETE FROM sessions WHERE token_hash = ?', hashToken(sid));
+}
+
+export function dropUserSessions(userId: number, exceptSid?: string): void {
+  if (exceptSid) {
+    sql.run('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?', userId, hashToken(exceptSid));
+  } else {
+    sql.run('DELETE FROM sessions WHERE user_id = ?', userId);
+  }
+}
 
 export interface ApiKeyInfo {
   id: number;
@@ -366,7 +434,7 @@ export function createApiKey(userId: number, rawName: unknown): { id: number; ke
     userId,
     name,
     prefix,
-    hashKey(key),
+    hashToken(key),
     now(),
   );
   return { id: Number(lastInsertRowid), key, prefix };
@@ -381,7 +449,7 @@ export function authenticateApiKey(key: string): { user: User; keyId: number } |
   if (!key.startsWith(KEY_PREFIX)) return null;
   const row = sql.get<{ id: number; user_id: number; last_used_at: number | null }>(
     'SELECT id, user_id, last_used_at FROM api_keys WHERE key_hash = ? AND revoked = 0',
-    hashKey(key),
+    hashToken(key),
   );
   if (!row) return null;
   const user = getUser(row.user_id);
@@ -393,7 +461,11 @@ export function authenticateApiKey(key: string): { user: User; keyId: number } |
 // ── Cài đặt chung ────────────────────────────────────────────────────
 
 /** Khách chưa đăng nhập có được hỏi đáp trên dữ liệu chung không (mặc định: có). */
-export const guestAccessEnabled = () => kvGet('guest_access') !== '0';
+/**
+ * Khách (chưa đăng nhập) được hỏi trên dữ liệu chung hay không. Mặc định TẮT: chỉ bật khi quản trị viên
+ * chủ động bật trong tab Quản trị, để máy chủ mở ra mạng nội bộ không vô tình cho người ngoài đọc dữ liệu.
+ */
+export const guestAccessEnabled = () => kvGet('guest_access') === '1';
 export const setGuestAccess = (enabled: boolean) => kvSet('guest_access', enabled ? '1' : '0');
 
 /** Phòng ban nhận các thông báo từ nhóm WhatsApp (null = dữ liệu chung). */
@@ -448,6 +520,7 @@ export function resetAdminPassword(): void {
   const existing = sql.get<{ id: number }>("SELECT id FROM users WHERE username = 'admin'");
   if (existing) {
     sql.run("UPDATE users SET password_hash = ?, role = 'admin', active = 1 WHERE id = ?", hashPassword(password), existing.id);
+    dropUserSessions(existing.id);
   } else {
     createUser({ username: 'admin', displayName: 'Quản trị viên', password, role: 'admin' });
   }

@@ -81,7 +81,10 @@ let userNSId: number;
 
 before(async () => {
   admin = (await login('admin', adminPassword())).auth;
-  nhanSu = json(await post('/api/admin/departments', { name: 'Nhân sự' }, admin)).id;
+  // Khách mặc định bị tắt; các bài dưới đây kiểm tra quyền của khách nên bật lên trước.
+  assert.equal(accounts.guestAccessEnabled(), false, 'CSDL mới: khách phải bị tắt theo mặc định');
+  await post('/api/admin/settings', { guestAccess: true }, admin);
+  nhanSu =json(await post('/api/admin/departments', { name: 'Nhân sự' }, admin)).id;
   keToan = json(await post('/api/admin/departments', { name: 'Kế toán' }, admin)).id;
 
   const base = { kind: 'announcement' as const, extracted: '', ts: 1000 };
@@ -279,4 +282,76 @@ test('quản lý tài khoản: khoá, đổi mật khẩu, bảo vệ quản tr�
 
   assert.equal((await del(`/api/admin/users/${managerId}`, admin)).statusCode, 200);
   assert.equal(json(await get('/api/session', managerNS)).user, null, 'xoá tài khoản thì phiên cũng mất');
+});
+
+test('phiên đăng nhập lưu trong SQLite vẫn còn hiệu lực qua lần dựng server mới', async () => {
+  const secondApp = await buildServer();
+  try {
+    const res = await secondApp.inject({ method: 'GET', url: '/api/session', cookies: admin.cookies });
+    assert.equal(res.statusCode, 200);
+    assert.equal(json(res).user?.username, 'admin');
+  } finally {
+    await secondApp.close();
+  }
+});
+
+test('chuyển phòng ban tài liệu giữ nguyên vector, báo lỗi và trả về id mới', async () => {
+  await post('/api/admin/users', { username: 'ha.ns', name: 'Hà', password: PASSWORD, role: 'user', departments: [nhanSu] }, admin);
+  const haNS = (await login('ha.ns', PASSWORD)).auth;
+
+  // Đưa tài liệu Kế toán "Noi quy chung.md" đã có từ bài test trước về phòng Nhân sự rồi về lại dữ liệu chung.
+  const idKeToan = 'doc:ke-toan/Noi quy chung.md';
+  await store.embedPending();
+  assert.equal(store.stats().pendingEmbeddings, 0);
+
+  const rep = await post('/api/reports', { sourceId: idKeToan, description: 'Tài liệu bị mờ trang 2' }, admin);
+  assert.equal(rep.statusCode, 200);
+
+  const moved1 = await post(`/api/admin/sources/${encodeURIComponent(idKeToan)}/department`, { departmentId: nhanSu }, admin);
+  assert.equal(moved1.statusCode, 200, moved1.payload);
+  const body1 = json(moved1) as { ok: boolean; id: string; departmentId: number | null };
+  assert.equal(body1.id, 'doc:nhan-su/Noi quy chung.md');
+  assert.equal(store.stats().pendingEmbeddings, 0, 'không phải embed lại khi chuyển phòng ban');
+
+  const foundNS = json(await get('/api/v1/search?q=' + encodeURIComponent('Đi làm đúng giờ'), haNS)) as { sourceId: string }[];
+  assert.ok(foundNS.some((h) => h.sourceId === body1.id));
+  const foundGuest = json(await get('/api/v1/search?q=' + encodeURIComponent('Đi làm đúng giờ'))) as { sourceId: string }[];
+  assert.ok(foundGuest.every((h) => h.sourceId !== body1.id));
+
+  const reports = json(await get('/api/reports', admin)) as { sourceTitle: string; departmentId: number | null }[];
+  assert.ok(reports.some((r) => r.sourceTitle === 'Noi quy chung' && r.departmentId === nhanSu), 'báo lỗi vẫn gắn với nguồn mới');
+
+  // Chuyển tiếp lần 2 bằng id mới trả về.
+  const moved2 = await post(`/api/admin/sources/${encodeURIComponent(body1.id)}/department`, { departmentId: null }, admin);
+  assert.equal(moved2.statusCode, 200, moved2.payload);
+  assert.equal(json(moved2).id, 'doc:Noi quy chung.md');
+});
+
+test('từ chối symlink trỏ ra ngoài thư mục tài liệu', async () => {
+  const outsideFile = path.join(os.tmpdir(), `outside-secret-${Date.now()}.txt`);
+  const linkPath = path.join(docsDir, 'secret-link.txt');
+  fs.writeFileSync(outsideFile, 'bí mật ngoài thư mục');
+  fs.symlinkSync(outsideFile, linkPath);
+  try {
+    store.saveSource(
+      {
+        id: 'doc:secret-link.txt',
+        kind: 'document',
+        title: 'secret-link',
+        body: '',
+        extracted: 'bí mật ngoài thư mục',
+        ts: 1000,
+        filePath: linkPath,
+        fileName: 'secret-link.txt',
+        fileMime: 'text/plain',
+      },
+      [],
+    );
+    const res = await get('/api/files/' + encodeURIComponent('doc:secret-link.txt'), admin);
+    assert.equal(res.statusCode, 404);
+  } finally {
+    store.removeSource('doc:secret-link.txt');
+    fs.rmSync(linkPath, { force: true });
+    fs.rmSync(outsideFile, { force: true });
+  }
 });

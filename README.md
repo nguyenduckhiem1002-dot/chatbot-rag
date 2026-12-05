@@ -51,7 +51,7 @@ Sau đó bot tự xử lý: tin mới, tin được sửa (cập nhật chỉ m�
 
 ## Tài liệu công ty
 
-Chép tệp `.pdf`, `.docx`, `.md`, `.txt`, `.csv`, `.html` vào `data/docs/` (hoặc thư mục đặt ở `DOCS_DIR`), hay tải lên trong tab **Tài liệu công ty** (quản trị viên, hoặc quản lý phòng ban cho phòng ban của mình). Tệp trong thư mục con `data/docs/<mã-phòng-ban>/` thuộc riêng phòng ban đó. Thư mục được quét lại mỗi phút: tệp mới hoặc đã sửa được nạp, tệp bị xoá được gỡ. PDF dạng ảnh scan chưa đọc được.
+Chép tệp `.pdf`, `.docx`, `.md`, `.txt`, `.csv`, `.html` vào `data/docs/` (hoặc thư mục đặt ở `DOCS_DIR`), hay tải lên trong tab **Tài liệu công ty** (quản trị viên, hoặc quản lý phòng ban cho phòng ban của mình). Tệp trong thư mục con `data/docs/<mã-phòng-ban>/` thuộc riêng phòng ban đó. Thư mục được quét lại mỗi phút: tệp mới hoặc đã sửa được nạp, tệp bị xoá được gỡ. PDF dạng ảnh scan chưa đọc được. Tệp lớn hơn `DOCS_MAX_FILE_MB` (mặc định 100 MB) hoặc trích chữ bị lỗi được ghi nhớ và bỏ qua cho tới khi tệp được sửa; văn bản dài hơn 400.000 ký tự chỉ được đánh chỉ mục phần đầu (có cảnh báo trong log).
 
 Với kho lớn (hàng chục nghìn tệp):
 
@@ -75,8 +75,8 @@ Quyền được kiểm tra ở server cho từng yêu cầu; giao diện chỉ 
 
 - **Tài khoản quản trị đầu tiên** tên `admin`, được tạo khi hệ thống chưa có tài khoản nào. Mật khẩu lấy từ `ADMIN_CODE`; nếu để trống, server tự sinh và lưu ở `data/admin-code.txt`. Quên mật khẩu: `npm run reset-admin`.
 - **Tab Quản trị** (chỉ quản trị viên): thêm/đổi tên/xoá phòng ban; tạo tài khoản, đặt vai trò và phòng ban, đặt lại mật khẩu, khoá hoặc xoá tài khoản; tạo và thu hồi khoá API; chọn phòng ban cho thông báo từ nhóm WhatsApp; chuyển từng thông báo/tài liệu sang phân vùng khác; bật/tắt quyền của khách.
-- **Tài liệu theo phòng ban**: mỗi phòng ban có một thư mục con `data/docs/<mã-phòng-ban>/` (tạo sẵn khi thêm phòng ban). Tệp nằm trong thư mục con thuộc phòng ban đó, tệp nằm ngay trong `data/docs/` là dùng chung.
-- **Khách**: mặc định bật, tức ai mở được trang cũng hỏi được trên dữ liệu dùng chung. Tắt trong tab Quản trị thì mọi người phải đăng nhập.
+- **Tài liệu theo phòng ban**: mỗi phòng ban có một thư mục con `data/docs/<mã-phòng-ban>/` (tạo sẵn khi thêm phòng ban). Tệp nằm trong thư mục con thuộc phòng ban đó, tệp nằm ngay trong `data/docs/` là dùng chung. Tệp trong thư mục cấp 1 không trùng mã phòng ban nào là **chưa phân loại**: chỉ quản trị viên thấy, cho tới khi tạo phòng ban có mã trùng tên thư mục hoặc chuyển tệp đi (đặt `DOCS_UNMATCHED_FOLDERS=shared` để coi chúng là dùng chung như phiên bản cũ).
+- **Khách**: mặc định tắt, mọi người phải đăng nhập. Bật trong tab Quản trị thì ai mở được trang cũng hỏi được trên dữ liệu dùng chung.
 - Mật khẩu lưu dạng băm scrypt. Luôn phải còn ít nhất một quản trị viên đang hoạt động. Đổi mật khẩu hoặc khoá tài khoản thì các phiên đang mở của người đó mất hiệu lực.
 - Mặc định server chỉ nghe ở `127.0.0.1`. Để đồng nghiệp trong mạng nội bộ truy cập, đặt `HOST=0.0.0.0`; khi đó nên tắt quyền của khách và đặt sau một proxy có HTTPS (cookie phiên và khoá API đi qua HTTP thường thì đọc trộm được).
 - Cấu hình hệ thống (model, khoá LLM, thư mục dữ liệu) chỉ nằm trong `.env` trên máy chủ, không chỉnh được từ web.
@@ -101,7 +101,7 @@ Quản trị viên tạo khoá trong tab Quản trị → **Khoá API**. Mỗi k
 curl http://localhost:3000/api/v1/ask -H "Authorization: Bearer $CHATBOT_API_KEY" -H "Content-Type: application/json" -d '{"question": "Giờ làm việc của công ty?"}'
 ```
 
-Lỗi trả về dạng `{ "error": "..." }`: `401` khoá sai hoặc đã thu hồi (không bao giờ bị coi là khách), `403` thiếu quyền, `429` quá giới hạn (`CHAT_PER_MINUTE`, mặc định 20 câu hỏi mỗi phút cho một tài khoản), `502` không gọi được mô hình. Quản lý tài khoản, phòng ban và khoá nằm ở `/api/admin/*`, chỉ dùng được bằng phiên đăng nhập hoặc khoá của quản trị viên.
+Lỗi trả về dạng `{ "error": "..." }`: `401` khoá sai hoặc đã thu hồi (không bao giờ bị coi là khách), `403` thiếu quyền, `429` quá giới hạn (`CHAT_PER_MINUTE`, mặc định 20 câu hỏi mỗi phút cho một tài khoản; `/api/v1/search` được gấp 3 lần), `502` không gọi được mô hình. Quản lý tài khoản, phòng ban và khoá nằm ở `/api/admin/*`, chỉ dùng được bằng phiên đăng nhập hoặc khoá của quản trị viên.
 
 ## Báo lỗi biểu mẫu
 
@@ -145,7 +145,7 @@ npm run test:e2e
 - Tìm vector quét toàn bộ trong RAM (khoảng 4 KB và 0,6 micro giây cho mỗi đoạn với bge-m3, đo trên Apple M6): 300 nghìn đoạn mất khoảng 0,2 giây mỗi câu hỏi và 1,2 GB RAM. Quá cỡ đó nên chuyển sang sqlite-vec hoặc một vector DB.
 - Phiên đăng nhập web lưu trong SQLite, khởi động lại server không phải đăng nhập lại.
 - Một nguồn chỉ thuộc một phòng ban (hoặc dùng chung), chưa gắn được cho nhiều phòng ban cùng lúc. Chỉ nghe một nhóm WhatsApp, nên mọi thông báo mới vào cùng một phân vùng; muốn tách thì quản trị viên chuyển từng tin.
-- Chưa có nhật ký thao tác quản trị, chưa có đăng nhập một lần (SSO) hay xác thực hai bước. Giới hạn tần suất lưu trong RAM.
+- Chưa có nhật ký thao tác quản trị, chưa có đăng nhập một lần (SSO) hay xác thực hai bước. Giới hạn tần suất lưu trong RAM. Đăng nhập sai quá `LOGIN_PER_10_MIN` lần trong 10 phút thì tên đăng nhập đó bị khoá tạm (một IP được sai gấp 10 lần); đăng nhập đúng không bị tính. `GET /healthz` trả `{ "ok": true }` cho load balancer hoặc giám sát.
 - Test chống lợi dụng dùng bộ câu tự soạn: qua hết không có nghĩa là không còn cách lách, chỉ là các kiểu phổ biến đã bị chặn. Lớp bảo vệ chắc chắn là việc lọc dữ liệu theo quyền trước khi đưa cho LLM, không phải lời dặn trong prompt.
 - Chỉ nghe một nhóm; video và ghi âm chỉ lấy phần chú thích.
 

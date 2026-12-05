@@ -90,10 +90,29 @@ export function setTargetGroup(jid: string): void {
   }
 }
 
-function enqueue(msg: WAMessage): void {
+function enqueueTask(fn: () => void | Promise<void>, label: string): void {
   queue = queue
-    .then(() => handleMessage(msg))
-    .catch((err) => console.error('[whatsapp] lỗi xử lý tin nhắn:', (err as Error).message));
+    .then(fn)
+    .catch((err) => console.error(`[whatsapp] ${label}:`, (err as Error).message));
+}
+
+function enqueue(msg: WAMessage): void {
+  enqueueTask(() => handleMessage(msg), 'lỗi xử lý tin nhắn');
+}
+
+export function toByteSize(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+  if (value && typeof (value as { toNumber?: unknown }).toNumber === 'function') {
+    const n = (value as { toNumber(): number }).toNumber();
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return 0;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  }
+  return 0;
 }
 
 function toSeconds(value: unknown): number {
@@ -180,7 +199,7 @@ async function handleMessage(msg: WAMessage): Promise<void> {
 
   if (media && sock) {
     const mime = (media.mimetype ?? 'application/octet-stream').split(';')[0]!.trim();
-    const size = toSeconds(media.fileLength ?? 0);
+    const size = toByteSize(media.fileLength);
     const declaredName = content.documentMessage?.fileName ?? content.documentMessage?.title ?? null;
     const name = declaredName || `anh-${msg.key.id}${extensionFor(null, mime) || '.jpg'}`;
     if (size > MAX_MEDIA_BYTES) {
@@ -424,20 +443,20 @@ async function connect(): Promise<void> {
       const id = key.id;
 
       if (update.messageStubType === WAMessageStubType.REVOKE || update.message === null) {
-        queue = queue.then(() => {
+        enqueueTask(() => {
           if (revokeAnnouncement(id)) console.log(`[whatsapp] thông báo ${id} đã bị thu hồi, gỡ khỏi chỉ mục`);
-        });
+        }, 'lỗi thu hồi thông báo');
         continue;
       }
 
       const edited = normalizeMessageContent(update.message?.editedMessage?.message ?? undefined);
       if (edited) {
         const text = extractText(edited);
-        queue = queue.then(() => {
+        enqueueTask(() => {
           if (editAnnouncement(id, text, toSeconds(update.messageTimestamp))) {
             console.log(`[whatsapp] thông báo ${id} đã được sửa, cập nhật chỉ mục`);
           }
-        });
+        }, 'lỗi cập nhật thông báo');
       }
     }
   });

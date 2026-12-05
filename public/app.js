@@ -96,10 +96,18 @@ $('#confirm-cancel').addEventListener('click', () => $('#confirm-dialog').close(
 
 function renderInline(raw, validCites) {
   let html = escapeHtml(raw);
-  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+  const codes = [];
+  html = html.replace(/`([^`]+)`/g, (_, code) => {
+    codes.push(code);
+    return `\u0000CODE${codes.length - 1}\u0000`;
+  });
   html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  // [chữ](url)
-  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+  // [chữ](url) — giữ chỗ trước khi bắt URL trần để tránh tạo thẻ <a> lồng nhau.
+  const links = [];
+  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+    links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    return `\u0000LINK${links.length - 1}\u0000`;
+  });
   // URL trần (không nằm trong thẻ a vừa tạo)
   html = html.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?])/g, (_, pre, url) => `${pre}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
   // Trích dẫn [1], [2][3], [1, 2]
@@ -108,13 +116,24 @@ function renderInline(raw, validCites) {
     if (!parts.every((n) => validCites.has(n))) return whole;
     return parts.map((n) => `<button type="button" class="cite" data-cite="${n}" title="Xem nguồn ${n}">${n}</button>`).join('');
   });
-  return html;
+  html = html.replace(/\u0000LINK(\d+)\u0000/g, (_, i) => links[Number(i)]);
+  return html.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => `<code>${codes[Number(i)]}</code>`);
 }
+
+const TABLE_SEP = /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/;
+const splitTableRow = (row) =>
+  row
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
 
 function renderMarkdown(text, validCites) {
   const out = [];
   let list = null;
   let para = [];
+  let codeBlock = null;
   const flushPara = () => {
     if (para.length) out.push(`<p>${para.join('<br>')}</p>`);
     para = [];
@@ -123,8 +142,45 @@ function renderMarkdown(text, validCites) {
     if (list) out.push(`<${list.tag}>${list.items.map((i) => `<li>${i}</li>`).join('')}</${list.tag}>`);
     list = null;
   };
-  for (const line of text.split('\n')) {
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      if (codeBlock !== null) {
+        out.push(`<pre><code>${escapeHtml(codeBlock.join('\n'))}</code></pre>`);
+        codeBlock = null;
+      } else {
+        flushPara();
+        flushList();
+        codeBlock = [];
+      }
+      continue;
+    }
+    if (codeBlock !== null) {
+      codeBlock.push(line);
+      continue;
+    }
+    if (trimmed.includes('|') && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1].trim())) {
+      flushPara();
+      flushList();
+      const headers = splitTableRow(trimmed);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length) {
+        const rowTrimmed = lines[i].trim();
+        if (!rowTrimmed || !rowTrimmed.includes('|') || rowTrimmed.startsWith('```')) break;
+        bodyRows.push(splitTableRow(rowTrimmed));
+        i++;
+      }
+      i--;
+      const headHtml = `<thead><tr>${headers.map((h) => `<th>${renderInline(h, validCites)}</th>`).join('')}</tr></thead>`;
+      const bodyHtml = bodyRows.length
+        ? `<tbody>${bodyRows.map((r) => `<tr>${headers.map((_, ci) => `<td>${renderInline(r[ci] ?? '', validCites)}</td>`).join('')}</tr>`).join('')}</tbody>`
+        : '';
+      out.push(`<div class="table-wrap"><table>${headHtml}${bodyHtml}</table></div>`);
+      continue;
+    }
     const bullet = trimmed.match(/^[-*•]\s+(.*)$/);
     const numbered = trimmed.match(/^\d+[.)]\s+(.*)$/);
     const heading = trimmed.match(/^#{1,4}\s+(.*)$/);
@@ -148,6 +204,7 @@ function renderMarkdown(text, validCites) {
       para.push(renderInline(trimmed, validCites));
     }
   }
+  if (codeBlock !== null) out.push(`<pre><code>${escapeHtml(codeBlock.join('\n'))}</code></pre>`);
   flushPara();
   flushList();
   return out.join('');
@@ -444,7 +501,8 @@ const canManage = () => role() === 'admin' || role() === 'manager';
 /** Nhãn tên phòng ban cho dữ liệu riêng; dữ liệu chung (null) không có nhãn. */
 function departmentBadge(departmentId) {
   if (departmentId === null || departmentId === undefined) return null;
-  const name = session.departments.find((d) => d.id === departmentId)?.name;
+  // -1: tài liệu trong thư mục không trùng phòng ban nào, chỉ quản trị viên thấy (xem src/store.ts).
+  const name = departmentId === -1 ? 'Chưa phân loại' : session.departments.find((d) => d.id === departmentId)?.name;
   return name ? el('span', { class: 'badge dept', text: name }) : null;
 }
 

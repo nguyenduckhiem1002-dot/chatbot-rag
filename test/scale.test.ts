@@ -221,3 +221,61 @@ test('nguồn bị sửa trong lúc đang embed thì vector cũ không bị ghi 
   assert.deepEqual([...stored], [...bow(`Thông báo ngày ${formatDate(ts)}\n${newText}`)]);
   assert.equal(store.stats().pendingEmbeddings, 0);
 });
+
+test('scanDocs chạy chồng không bỏ sót tệp mới hoặc cờ allowMassRemoval', async () => {
+  // Đưa kho về trạng thái sạch rồi tạo nhiều tệp để lượt quét đầu đang chạy dở khi gọi lượt hai.
+  for (let i = 0; i < 30; i++) write(`concurrent/doc-${i}.md`, `Tài liệu đồng thời ${i}: nội dung chuẩn ${i}.`);
+  const first = ingest.scanDocs();
+  write('concurrent/doc-late.md', 'Tài liệu thêm ngay khi đang quét: quy định bổ sung.');
+  const second = ingest.scanDocs();
+  await first;
+  await second;
+  assert.ok(store.getSource('doc:concurrent/doc-late.md'), 'lượt quét kế tiếp phải nạp tệp vừa thêm');
+
+  // Xoá quá nửa kho trong lúc một lượt quét thường đang chạy; lượt hai có allowMassRemoval phải được tôn trọng.
+  const scan1 = ingest.scanDocs();
+  for (let i = 0; i < 25; i++) fs.rmSync(file(`concurrent/doc-${i}.md`));
+  const scan2 = ingest.scanDocs({ allowMassRemoval: true });
+  await scan1;
+  const res2 = await scan2;
+  assert.equal(res2.removed, 25);
+});
+
+test('listResources tìm được tài nguyên cũ kể cả khi có hơn 500 mục mới hơn', () => {
+  store.saveSource(
+    { id: 'wa:old-form', kind: 'announcement', title: 'Thông báo cũ', body: 'Form đăng ký thẻ xe cũ', ts: 100 },
+    [{ kind: 'link', url: 'https://forms.gle/old-parking-form', title: 'Form thẻ xe đặc biệt 2020', isForm: true }],
+  );
+  for (let i = 0; i < 520; i++) {
+    store.saveSource(
+      { id: `wa:bulk-${i}`, kind: 'announcement', title: `Tin ${i}`, body: `Nội dung ${i}`, ts: 2000 + i },
+      [{ kind: 'link', url: `https://example.com/item-${i}`, title: `Liên kết ${i}`, isForm: true }],
+    );
+  }
+  const found = store.listResources({ query: 'the xe dac biet 2020', formsOnly: true });
+  assert.equal(found.length, 1);
+  assert.equal(found[0]!.url, 'https://forms.gle/old-parking-form');
+});
+
+test('moveDocumentSource không lỗi UNIQUE khi đích còn bản ghi mồ côi và đồng bộ lại vector cache', async () => {
+  write('src-move.md', 'Nội dung tài liệu cần chuyển phòng ban.');
+  await ingest.scanDocs();
+  await store.embedPending();
+  await store.search('chuyển phòng ban');
+
+  // Tạo bản ghi mồ côi tại đích (giả lập tệp cũ vừa bị xoá nhưng chưa kịp dọn DB).
+  store.saveSource(
+    { id: 'doc:kho/src-move.md', kind: 'document', title: 'cu', body: '', extracted: 'bản cũ mồ côi', ts: 100, departmentId: null },
+    [],
+  );
+  await store.embedPending();
+  const staleChunks = chunkIds('doc:kho/src-move.md');
+  assert.ok(staleChunks.length > 0);
+
+  const ok = store.moveDocumentSource('doc:src-move.md', 'doc:kho/src-move.md', file('kho/src-move.md'), 'kho/src-move.md', null);
+  assert.equal(ok, true);
+  assert.equal(store.getSource('doc:src-move.md'), undefined);
+  assert.match(store.getSource('doc:kho/src-move.md')!.extracted, /Nội dung tài liệu cần chuyển/);
+  assert.equal(store.stats().pendingEmbeddings, 0);
+  assert.deepEqual(store.cachedVectorKeys(), truth('fake:b'));
+});

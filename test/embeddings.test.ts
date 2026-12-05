@@ -12,7 +12,7 @@ process.env.DOCS_DIR = path.join(dataDir, 'docs');
 process.env.WA_ENABLED = 'false';
 
 const { profileFor } = await import('../src/embeddings.ts');
-const { pickGroupByName, qrWithSecret } = await import('../src/whatsapp.ts');
+const { pickGroupByName, qrWithSecret, toByteSize } = await import('../src/whatsapp.ts');
 const store = await import('../src/store.ts');
 const { closeDb } = store;
 const { looksLikePhone } = await import('../src/text.ts');
@@ -105,4 +105,15 @@ test('số điện thoại không bao giờ thành tên hiển thị của ngư�
   assert.equal(store.nameSender('84912345678@s.whatsapp.net', '+84 912 345 678'), 0);
   assert.equal(store.nameSender('84912345678@s.whatsapp.net', 'Chị Lan'), 2);
   assert.equal(store.getSource('wa:b')?.sender_name, 'Chị Lan');
+});
+
+test('toByteSize đọc kích thước tệp an toàn, không rơi về timestamp', () => {
+  assert.equal(toByteSize(12345), 12345);
+  assert.equal(toByteSize({ toNumber: () => 2048 }), 2048);
+  assert.equal(toByteSize('0'), 0);
+  assert.equal(toByteSize('4096'), 4096);
+  assert.equal(toByteSize(undefined), 0);
+  assert.equal(toByteSize(null), 0);
+  assert.equal(toByteSize(-5), 0);
+  assert.equal(toByteSize(Number.NaN), 0);
 });

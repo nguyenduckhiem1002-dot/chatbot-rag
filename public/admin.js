@@ -79,6 +79,9 @@ const ROLE_HINT = {
 const CONNECTION_LABEL = { open: 'Đã kết nối', connecting: 'Đang kết nối…', close: 'Mất kết nối', disabled: 'Đang tắt' };
 const REPORT_STATUS = { sent: 'Đã nhắn người đăng', skipped: 'Đã báo gần đây', failed: 'Gửi thất bại', stored: 'Chỉ lưu', pending: 'Đang xử lý' };
 const COMMON = 'Dùng chung';
+/** Phân vùng của tài liệu nằm trong thư mục không trùng phòng ban nào (UNCLASSIFIED_DEPARTMENT ở src/store.ts). */
+const UNCLASSIFIED = -1;
+const UNCLASSIFIED_NAME = 'Chưa phân loại';
 
 // ── Trạng thái ───────────────────────────────────────────────────────
 
@@ -90,10 +93,18 @@ let pollTimer = null;
 let groupDirty = false;
 let dataKind = 'announcement';
 
-const departmentName = (id) => (id === null || id === undefined ? COMMON : (departments.find((d) => d.id === id)?.name ?? `Phòng ban #${id}`));
+const departmentName = (id) =>
+  id === null || id === undefined
+    ? COMMON
+    : id === UNCLASSIFIED
+      ? UNCLASSIFIED_NAME
+      : (departments.find((d) => d.id === id)?.name ?? `Phòng ban #${id}`);
 
 function departmentOptions(selected, { common = true } = {}) {
   return [
+    // Chỉ hiện để ô chọn đúng trạng thái hiện tại; không chuyển chủ động vào đây được.
+    selected === UNCLASSIFIED &&
+      el('option', { value: String(UNCLASSIFIED), selected: true, disabled: true, text: `${UNCLASSIFIED_NAME} (chỉ quản trị viên thấy)` }),
     common && el('option', { value: '', selected: selected === null || selected === undefined, text: `${COMMON} (mọi người đều thấy)` }),
     departments.map((d) => el('option', { value: d.id, selected: d.id === selected, text: d.name })),
   ];
@@ -636,6 +647,7 @@ async function loadData() {
                       );
                       if (!moved) e.target.value = item.departmentId ?? '';
                       else {
+                        if (moved.id) item.id = moved.id;
                         item.departmentId = departmentId;
                         loadDepartments().catch(() => {});
                       }

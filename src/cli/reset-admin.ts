@@ -6,4 +6,4 @@ import { closeDb } from '../store.ts';
 resetAdminPassword();
 closeDb();
 console.log(`Đã đặt lại mật khẩu cho tài khoản "admin". Mật khẩu mới nằm trong tệp ${adminPasswordFile}`);
-console.log('Nếu server đang chạy, các phiên đăng nhập cũ của admin vẫn còn hiệu lực cho tới khi khởi động lại server.');
+console.log('Các phiên đăng nhập cũ của tài khoản "admin" đã bị thu hồi ngay lập tức.');

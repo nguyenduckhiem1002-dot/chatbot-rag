@@ -13,6 +13,13 @@ export type Scope = 'all' | SourceKind;
  */
 export type Visibility = 'all' | number[];
 
+/**
+ * Phân vùng "chưa phân loại": tài liệu nằm trong thư mục không khớp phòng ban nào. Không phòng ban nào
+ * có id âm (AUTOINCREMENT bắt đầu từ 1), nên chỉ quản trị viên ('all') thấy được, cho tới khi được chuyển
+ * vào phòng ban hoặc dữ liệu chung. Mặc định đóng như vậy để thư mục đặt tên tự do không thành công khai.
+ */
+export const UNCLASSIFIED_DEPARTMENT = -1;
+
 function visibleSql(visibility: Visibility, alias = 's'): { sql: string; params: number[] } {
   if (visibility === 'all') return { sql: '', params: [] };
   if (visibility.length === 0) return { sql: ` AND ${alias}.department_id IS NULL`, params: [] };
@@ -114,6 +121,8 @@ const db = new DatabaseSync(config.dbPath);
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
+  -- Tiến trình khác (vd \`npm run ingest-docs\`) đang ghi thì chờ tối đa 5 giây thay vì lỗi "database is locked" ngay.
+  PRAGMA busy_timeout = 5000;
 
   CREATE TABLE IF NOT EXISTS sources (
     id TEXT PRIMARY KEY,
@@ -187,7 +196,13 @@ db.exec(`
 
   -- Tìm đoạn chờ embedding (model NULL hoặc khác model hiện tại) mà không phải quét cả bảng chunks.
   CREATE INDEX IF NOT EXISTS chunks_model ON chunks(model);
+  CREATE INDEX IF NOT EXISTS reports_resource ON reports(resource_id);
 `);
+
+// Các cột hash, file_size, file_mtime, department_id nằm SAU cột extracted (có thể dài hàng trăm KB) trong mỗi
+// dòng sources, nên đọc chúng từ bảng là phải đi hết chuỗi trang tràn của extracted. Index phủ này cho lượt
+// quét tài liệu mỗi phút (listDocumentIndex) đọc thẳng từ index mà không chạm tới văn bản đã lưu.
+db.exec('CREATE INDEX IF NOT EXISTS sources_doc_index ON sources(kind, id, hash, file_size, file_mtime, department_id)');
 
 // Dữ liệu cũ từng dùng số điện thoại làm tên người đăng khi chưa biết tên: gỡ đi để không lộ trên web.
 db.exec("UPDATE sources SET sender_name = NULL WHERE sender_name GLOB '+[0-9]*' AND sender_name NOT GLOB '*[A-Za-z]*'");
@@ -340,6 +355,64 @@ export function setSourceDepartment(id: string, departmentId: number | null): bo
   return Number(changed) > 0;
 }
 
+/**
+ * Chuyển tài liệu sang thư mục/phòng ban mới nhưng giữ nguyên các đoạn, vector đã embed,
+ * id tài nguyên và báo lỗi liên quan.
+ */
+export function moveDocumentSource(
+  oldId: string,
+  newId: string,
+  newFilePath: string,
+  newRelativeUrl: string,
+  departmentId: number | null,
+): boolean {
+  const oldChunks = [...cachedChunkIds(oldId), ...(oldId === newId ? [] : cachedChunkIds(newId))];
+  const moved = transaction(() => {
+    const source = getSource(oldId);
+    if (!source || source.kind !== 'document') return false;
+    if (oldId === newId) {
+      run('UPDATE sources SET file_path = ?, department_id = ? WHERE id = ?', newFilePath, departmentId, oldId);
+      return true;
+    }
+    if (getSource(newId)) {
+      deleteChunks(newId);
+      run('DELETE FROM resources WHERE source_id = ?', newId);
+      run('DELETE FROM doc_skips WHERE id = ?', newId);
+      run('DELETE FROM sources WHERE id = ?', newId);
+    }
+    run(
+      `INSERT INTO sources (id, kind, title, body, extracted, sender_jid, sender_name, ts, file_path, file_name, file_mime, hash, edited_ts, deleted, department_id, file_size, file_mtime)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      newId,
+      source.kind,
+      source.title,
+      source.body,
+      source.extracted,
+      source.sender_jid,
+      source.sender_name,
+      source.ts,
+      newFilePath,
+      source.file_name,
+      source.file_mime,
+      source.hash,
+      source.edited_ts,
+      source.deleted,
+      departmentId,
+      source.file_size,
+      source.file_mtime,
+    );
+    run('UPDATE chunks SET source_id = ? WHERE source_id = ?', newId, oldId);
+    run('UPDATE resources SET source_id = ? WHERE source_id = ?', newId, oldId);
+    run("UPDATE resources SET url = ? WHERE source_id = ? AND kind = 'file'", newRelativeUrl, newId);
+    run('UPDATE reports SET source_id = ? WHERE source_id = ?', newId, oldId);
+    run('DELETE FROM doc_skips WHERE id = ?', oldId);
+    run('DELETE FROM sources WHERE id = ?', oldId);
+    return true;
+  });
+  if (moved) resyncCache(newId, oldChunks);
+  return moved;
+}
+
 /** Thông báo bị thu hồi: ẩn khỏi tìm kiếm nhưng vẫn giữ bản ghi. */
 export function markDeleted(id: string): boolean {
   const changed = run('UPDATE sources SET deleted = 1 WHERE id = ? AND deleted = 0', id).changes;
@@ -388,6 +461,23 @@ export function listSources(kind: SourceKind, limit = 50, offset = 0, visibility
   const vis = visibleSql(visibility);
   return all<SourceRow>(
     `SELECT s.* FROM sources s WHERE s.kind = ? AND s.deleted = 0${vis.sql} ORDER BY s.ts DESC LIMIT ? OFFSET ?`,
+    kind,
+    ...vis.params,
+    limit,
+    offset,
+  );
+}
+
+/** Đủ dài cho đoạn trích 280 ký tự ở danh sách, nhưng không kéo toàn văn (tới 400.000 ký tự) mỗi tài liệu. */
+const PREVIEW_CHARS = 2000;
+
+/** Như listSources nhưng cột extracted chỉ còn phần đầu: dùng cho các trang danh sách. */
+export function listSourcePreviews(kind: SourceKind, limit = 50, offset = 0, visibility: Visibility = 'all'): SourceRow[] {
+  const vis = visibleSql(visibility);
+  return all<SourceRow>(
+    `SELECT s.id, s.kind, s.title, s.body, substr(s.extracted, 1, ${PREVIEW_CHARS}) AS extracted, s.sender_jid, s.sender_name,
+            s.ts, s.file_path, s.file_name, s.file_mime, s.hash, s.edited_ts, s.deleted, s.department_id, s.file_size, s.file_mtime
+     FROM sources s WHERE s.kind = ? AND s.deleted = 0${vis.sql} ORDER BY s.ts DESC LIMIT ? OFFSET ?`,
     kind,
     ...vis.params,
     limit,
@@ -467,23 +557,26 @@ export function listResources(opts: { query?: string; formsOnly?: boolean; limit
   const where = ['s.deleted = 0'];
   if (opts.formsOnly) where.push('r.is_form = 1');
   const vis = visibleSql(opts.visibility ?? 'all');
-  const rows = all<ResourceListItem>(
-    `SELECT r.*, s.kind AS source_kind, s.title AS source_title, s.sender_name, s.ts, s.department_id,
+  const limit = opts.limit ?? 100;
+  const tokens = tokenize(opts.query ?? '');
+  const baseSql = `SELECT r.*, s.kind AS source_kind, s.title AS source_title, s.sender_name, s.ts, s.department_id,
             (SELECT COUNT(*) FROM reports p WHERE p.resource_id = r.id) AS open_reports
      FROM resources r JOIN sources s ON s.id = r.source_id
      WHERE ${where.join(' AND ')}${vis.sql}
-     ORDER BY s.ts DESC LIMIT 500`,
-    ...vis.params,
-  );
-  const tokens = tokenize(opts.query ?? '');
-  const filtered =
-    tokens.length === 0
-      ? rows
-      : rows.filter((row) => {
-          const haystack = normalizeForSearch(`${row.title} ${row.url} ${row.source_title}`);
-          return tokens.every((t) => haystack.includes(t));
-        });
-  return filtered.slice(0, opts.limit ?? 100);
+     ORDER BY s.ts DESC`;
+  if (tokens.length === 0) {
+    return all<ResourceListItem>(`${baseSql} LIMIT ?`, ...vis.params, limit);
+  }
+  const filtered: ResourceListItem[] = [];
+  for (const raw of db.prepare(baseSql).iterate(...vis.params)) {
+    const row = raw as unknown as ResourceListItem;
+    const haystack = normalizeForSearch(`${row.title} ${row.url} ${row.source_title}`);
+    if (tokens.every((t) => haystack.includes(t))) {
+      filtered.push(row);
+      if (filtered.length >= limit) break;
+    }
+  }
+  return filtered;
 }
 
 // ── Báo lỗi ──────────────────────────────────────────────────────────
@@ -672,27 +765,40 @@ let vectorCache: CachedVector[] | null = null;
 /** Model của các vector đang nằm trong cache; đổi model là cache hết dùng được. */
 let vectorCacheModel = '';
 
-/** Cache nếu đã nạp và còn đúng model, ngược lại bỏ đi để lần tìm sau nạp lại. */
+/**
+ * `PRAGMA data_version` lúc nạp cache. Số này chỉ đổi khi một kết nối KHÁC (tiến trình khác, vd
+ * `npm run ingest-docs` chạy song song server) ghi vào CSDL; khi đó cache không còn khớp và phải nạp lại.
+ */
+let vectorCacheDataVersion = -1;
+const dataVersion = () => Number((db.prepare('PRAGMA data_version').get() as { data_version: number }).data_version);
+
+/** Cache nếu đã nạp, còn đúng model và không có tiến trình nào khác ghi CSDL; ngược lại bỏ đi để lần tìm sau nạp lại. */
 function liveCache(): CachedVector[] | null {
-  if (vectorCache && vectorCacheModel !== getEmbedder().id) vectorCache = null;
+  if (vectorCache && (vectorCacheModel !== getEmbedder().id || vectorCacheDataVersion !== dataVersion())) vectorCache = null;
   return vectorCache;
 }
 
 type VectorRow = { id: number; kind: SourceKind; department_id: number | null; embedding: Uint8Array };
-const VECTOR_SQL = `SELECT c.id, s.kind, s.department_id, c.embedding
-     FROM chunks c JOIN sources s ON s.id = c.source_id
-     WHERE c.embedding IS NOT NULL AND c.model = ? AND s.deleted = 0`;
+const VECTOR_FROM = `SELECT c.id, s.kind, s.department_id, c.embedding FROM chunks c JOIN sources s ON s.id = c.source_id`;
+const VECTOR_SQL = `${VECTOR_FROM} WHERE c.embedding IS NOT NULL AND c.model = ? AND s.deleted = 0`;
+/**
+ * Vector của một nguồn. Dấu `+` trước c.model ngăn SQLite chọn index chunks_model (gần như mọi đoạn có
+ * cùng model, nên đi theo index đó là duyệt cả bảng) và buộc đi theo chunks_source.
+ */
+const SOURCE_VECTOR_SQL = `${VECTOR_FROM} WHERE c.source_id = ? AND c.embedding IS NOT NULL AND +c.model = ? AND s.deleted = 0`;
 const toCached = (r: VectorRow): CachedVector => ({ chunkId: r.id, kind: r.kind, departmentId: r.department_id, vec: fromBlob(r.embedding) });
 
 function loadVectors(): CachedVector[] {
   const live = liveCache();
   if (live) return live;
   const model = getEmbedder().id;
+  const version = dataVersion();
   const loaded: CachedVector[] = [];
   // Đọc từng dòng thay vì gom cả bảng vào một mảng rồi mới sao chép, để không tốn gấp đôi RAM.
   for (const row of db.prepare(VECTOR_SQL).iterate(model)) loaded.push(toCached(row as unknown as VectorRow));
   vectorCache = loaded;
   vectorCacheModel = model;
+  vectorCacheDataVersion = version;
   return loaded;
 }
 
@@ -710,7 +816,7 @@ function resyncCache(sourceId: string, oldChunkIds: number[]): void {
     const gone = new Set(oldChunkIds);
     cache = vectorCache = cache.filter((v) => !gone.has(v.chunkId));
   }
-  const rows = all<VectorRow>(`${VECTOR_SQL} AND c.source_id = ?`, vectorCacheModel, sourceId);
+  const rows = all<VectorRow>(SOURCE_VECTOR_SQL, sourceId, vectorCacheModel);
   for (const row of rows) cache.push(toCached(row));
 }
 
@@ -793,17 +899,26 @@ export async function search(
   vectorIds.forEach((id, rank) => scores.set(id, (scores.get(id) ?? 0) + 1 / (K + rank + 1)));
   keywordIds.forEach((id, rank) => scores.set(id, (scores.get(id) ?? 0) + 1 / (K + rank + 1)));
 
-  const top = [...scores.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit);
-  if (top.length === 0) return [];
+  // Xếp hạng dư ra một chút: đoạn nào bị loại ở bước kiểm quyền dưới đây thì vẫn đủ `limit` kết quả.
+  const ranked = [...scores.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit * 2);
+  if (ranked.length === 0) return [];
+  // Kiểm quyền lại trên CSDL, không tin bản sao phòng ban trong cache vector: cache có thể cũ (dữ liệu vừa
+  // đổi phòng ban, hoặc bị tiến trình khác sửa) và không bao giờ được là thứ duy nhất đứng giữa người hỏi
+  // và dữ liệu phòng ban khác.
+  const vis = visibleSql(visibility);
+  const scopeSql = scope === 'all' ? '' : ' AND s.kind = ?';
   const rows = all<{ id: number; source_id: string; idx: number; content: string }>(
-    `SELECT id, source_id, idx, content FROM chunks WHERE id IN (${top.map(() => '?').join(',')})`,
-    ...top.map(([id]) => id),
+    `SELECT c.id, c.source_id, c.idx, c.content FROM chunks c JOIN sources s ON s.id = c.source_id
+     WHERE c.id IN (${ranked.map(() => '?').join(',')}) AND s.deleted = 0${scopeSql}${vis.sql}`,
+    ...ranked.map(([id]) => id),
+    ...(scope === 'all' ? [] : [scope]),
+    ...vis.params,
   );
   const byId = new Map(rows.map((r) => [r.id, r]));
-  return top.flatMap(([id, score]) => {
+  return ranked.flatMap(([id, score]) => {
     const row = byId.get(id);
     return row ? [{ chunkId: id, sourceId: row.source_id, idx: row.idx, content: row.content, score }] : [];
-  });
+  }).slice(0, limit);
 }
 
 // ── Thống kê ─────────────────────────────────────────────────────────
@@ -818,6 +933,11 @@ export function stats() {
     reports: count('SELECT COUNT(*) AS n FROM reports'),
     pendingEmbeddings: pendingEmbeddings(),
   };
+}
+
+/** Ném lỗi nếu CSDL không đọc được (dùng cho /healthz). */
+export function pingDb(): void {
+  get('SELECT 1');
 }
 
 export function closeDb(): void {

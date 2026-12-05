@@ -40,6 +40,15 @@ const MAX_SOURCES = 6;
 const FULL_TEXT_LIMIT = 1800;
 const RECENT_ANNOUNCEMENTS = 3;
 
+/** Nối hai đoạn liền kề mà bỏ phần chữ chồng lấp do chunkText(..., overlap) tạo ra. */
+function mergeOverlap(prev: string, next: string): string {
+  const max = Math.min(220, prev.length, next.length);
+  for (let len = max; len >= 20; len--) {
+    if (prev.endsWith(next.slice(0, len))) return prev + next.slice(len);
+  }
+  return `${prev}\n${next}`;
+}
+
 export function toSourceView(source: SourceRow, n: number, resources: ResourceRow[], snippet?: string): SourceView {
   return {
     n,
@@ -140,8 +149,23 @@ export async function prepare(question: string, history: ChatTurn[], scope: Scop
     if (full.length > FULL_TEXT_LIMIT) {
       const wanted = hitIdx.get(id);
       const chunks = getChunks(id);
-      const picked = wanted ? chunks.filter((c) => wanted.has(c.idx)) : chunks.slice(0, 2);
-      content = picked.map((c) => c.content).join('\n[…]\n');
+      let picked: { idx: number; content: string }[];
+      if (wanted) {
+        const selected = new Set<number>(wanted);
+        for (const idx of wanted) {
+          for (const neighbor of [idx - 1, idx + 1]) {
+            if (selected.size >= 4) break;
+            if (neighbor >= 0 && neighbor < chunks.length) selected.add(neighbor);
+          }
+        }
+        picked = chunks.filter((c) => selected.has(c.idx));
+      } else {
+        picked = chunks.slice(0, 2);
+      }
+      content = picked.reduce((acc, c, j) => {
+        if (j === 0) return c.content;
+        return c.idx === picked[j - 1]!.idx + 1 ? mergeOverlap(acc, c.content) : `${acc}\n[…]\n${c.content}`;
+      }, '');
     }
     const view = toSourceView(source, i + 1, resources.get(id) ?? [], content);
     sources.push(view);

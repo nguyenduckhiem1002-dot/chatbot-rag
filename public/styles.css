@@ -248,6 +248,17 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; outli
 .bubble h4 { margin: 20px 0 8px; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
 .bubble strong { font-weight: 600; }
 .bubble code { background: var(--surface-2); padding: 2px 6px; border-radius: 6px; font-size: 14px; }
+.bubble pre {
+  margin: 0 0 12px; padding: 12px 14px; overflow-x: auto;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-s);
+  font-size: 13px; line-height: 1.5;
+}
+.bubble pre code { background: none; padding: 0; border-radius: 0; font-size: inherit; }
+.bubble .table-wrap { margin: 0 0 12px; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-s); }
+.bubble table { width: 100%; border-collapse: collapse; font-size: 14px; text-align: left; }
+.bubble th, .bubble td { padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.bubble th { background: var(--surface-2); font-weight: 600; color: var(--muted); }
+.bubble tr:last-child td { border-bottom: 0; }
 .cite {
   display: inline-grid; place-items: center;
   min-width: 20px; height: 20px; padding: 0 5px; margin: 0 2px;

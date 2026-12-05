@@ -170,3 +170,25 @@ test('xoá tệp tài liệu thì gỡ khỏi chỉ mục ở lần quét sau', 
   assert.equal(result.removed, 1);
   assert.equal(store.stats().documents, 0);
 });
+
+test('tài liệu dài được mở rộng thêm đoạn liền kề để không đứt ngữ cảnh', async () => {
+  const longDoc = [
+    '# Quy chế công tác phí',
+    'Đoạn mở đầu: quy chế áp dụng cho toàn bộ nhân viên chính thức khi đi công tác trong nước. ' + 'Chi tiết nền tảng. '.repeat(45),
+    'Đoạn giữa: mức phụ cấp lưu trú tối đa là 1.200.000 đồng mỗi đêm tại thành phố trực thuộc trung ương. ' + 'Chi tiết phụ cấp. '.repeat(45),
+    'Đoạn cuối: hồ sơ hoàn ứng gồm vé máy bay, hoá đơn khách sạn và bảng kê chi phí gửi kế toán trong 5 ngày. ' + 'Chi tiết chứng từ. '.repeat(45),
+  ].join('\n\n');
+  fs.writeFileSync(path.join(process.env.DOCS_DIR!, 'Quy che cong tac phi.md'), longDoc);
+  await ingest.scanDocs();
+  await store.embedPending();
+
+  const { sources, messages } = await prepare('mức phụ cấp lưu trú tối đa bao nhiêu?', [], 'document');
+  const docSource = sources.find((s) => s.id === 'doc:Quy che cong tac phi.md');
+  assert.ok(docSource, 'phải tìm thấy tài liệu dài');
+  const system = String(messages[0]!.content);
+  assert.match(system, /1\.200\.000 đồng/);
+  assert.match(system, /Đoạn mở đầu|hồ sơ hoàn ứng/, 'phải kèm ít nhất một đoạn liền kề');
+
+  fs.rmSync(path.join(process.env.DOCS_DIR!, 'Quy che cong tac phi.md'));
+  await ingest.scanDocs();
+});

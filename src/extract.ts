@@ -38,8 +38,13 @@ export async function extractText(buffer: Buffer, fileName: string, mime?: strin
   if (ext === '.pdf') {
     const { extractText: pdfText, getDocumentProxy } = await import('unpdf');
     const pdf = await getDocumentProxy(new Uint8Array(buffer));
-    const { text } = await pdfText(pdf, { mergePages: true });
-    return tidy(text);
+    try {
+      const { text } = await pdfText(pdf, { mergePages: true });
+      return tidy(text);
+    } finally {
+      // Không huỷ thì pdf.js giữ lại tài liệu (vài MB mỗi tệp) và tiến trình hết bộ nhớ sau vài nghìn PDF.
+      await pdf.loadingTask.destroy();
+    }
   }
   if (ext === '.docx') {
     const mammoth = await import('mammoth');
