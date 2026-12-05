@@ -46,6 +46,9 @@ export interface SourceRow {
   deleted: number;
   /** Phòng ban sở hữu nguồn này; NULL = dữ liệu chung. */
   department_id: number | null;
+  /** Kích thước (byte) và ngày sửa (ms) của tệp tài liệu lúc nạp, để lần quét sau khỏi đọc lại tệp chưa đổi. */
+  file_size: number | null;
+  file_mtime: number | null;
 }
 
 export interface ResourceRow {
@@ -84,6 +87,8 @@ export interface SourceInput {
   editedTs?: number | null;
   /** Bỏ trống (undefined) = giữ nguyên phòng ban hiện có; null = dữ liệu chung. */
   departmentId?: number | null;
+  fileSize?: number | null;
+  fileMtime?: number | null;
 }
 
 export interface ResourceInput {
@@ -170,6 +175,20 @@ if (!db.prepare('PRAGMA table_info(sources)').all().some((c) => (c as { name: st
 }
 db.exec('CREATE INDEX IF NOT EXISTS sources_department ON sources(department_id)');
 
+// Nâng cấp CSDL cũ: thêm kích thước và ngày sửa của tệp tài liệu.
+if (!db.prepare('PRAGMA table_info(sources)').all().some((c) => (c as { name: string }).name === 'file_size')) {
+  db.exec('ALTER TABLE sources ADD COLUMN file_size INTEGER');
+  db.exec('ALTER TABLE sources ADD COLUMN file_mtime INTEGER');
+}
+
+db.exec(`
+  -- Tệp tài liệu không trích được chữ (PDF scan, tệp rỗng): nhớ lại để không đọc lại mỗi lần quét.
+  CREATE TABLE IF NOT EXISTS doc_skips (id TEXT PRIMARY KEY, sig TEXT NOT NULL);
+
+  -- Tìm đoạn chờ embedding (model NULL hoặc khác model hiện tại) mà không phải quét cả bảng chunks.
+  CREATE INDEX IF NOT EXISTS chunks_model ON chunks(model);
+`);
+
 // Dữ liệu cũ từng dùng số điện thoại làm tên người đăng khi chưa biết tên: gỡ đi để không lộ trên web.
 db.exec("UPDATE sources SET sender_name = NULL WHERE sender_name GLOB '+[0-9]*' AND sender_name NOT GLOB '*[A-Za-z]*'");
 
@@ -228,15 +247,17 @@ function deleteChunks(sourceId: string): void {
 
 /** Ghi (hoặc ghi đè) một nguồn, cắt đoạn lại và đánh dấu chờ embedding. */
 export function saveSource(input: SourceInput, resources: ResourceInput[]): void {
+  const oldChunks = cachedChunkIds(input.id);
   transaction(() => {
     run(
-      `INSERT INTO sources (id, kind, title, body, extracted, sender_jid, sender_name, ts, file_path, file_name, file_mime, hash, edited_ts, deleted)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+      `INSERT INTO sources (id, kind, title, body, extracted, sender_jid, sender_name, ts, file_path, file_name, file_mime, hash, edited_ts, file_size, file_mtime, deleted)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
        ON CONFLICT(id) DO UPDATE SET
          kind = excluded.kind, title = excluded.title, body = excluded.body, extracted = excluded.extracted,
          sender_jid = excluded.sender_jid, sender_name = excluded.sender_name, ts = excluded.ts,
          file_path = excluded.file_path, file_name = excluded.file_name, file_mime = excluded.file_mime,
-         hash = excluded.hash, edited_ts = excluded.edited_ts, deleted = 0`,
+         hash = excluded.hash, edited_ts = excluded.edited_ts,
+         file_size = excluded.file_size, file_mtime = excluded.file_mtime, deleted = 0`,
       input.id,
       input.kind,
       input.title,
@@ -250,6 +271,8 @@ export function saveSource(input: SourceInput, resources: ResourceInput[]): void
       input.fileMime ?? null,
       input.hash ?? null,
       input.editedTs ?? null,
+      input.fileSize ?? null,
+      input.fileMtime ?? null,
     );
     if (input.departmentId !== undefined) run('UPDATE sources SET department_id = ? WHERE id = ?', input.departmentId, input.id);
 
@@ -292,7 +315,7 @@ export function saveSource(input: SourceInput, resources: ResourceInput[]): void
       );
     }
   });
-  vectorCache = null;
+  resyncCache(input.id, oldChunks);
 }
 
 export function getSource(id: string): SourceRow | undefined {
@@ -313,14 +336,14 @@ export function getSources(ids: string[]): Map<string, SourceRow> {
 /** Chuyển một nguồn sang phòng ban khác (null = dữ liệu chung). */
 export function setSourceDepartment(id: string, departmentId: number | null): boolean {
   const changed = run('UPDATE sources SET department_id = ? WHERE id = ?', departmentId, id).changes;
-  vectorCache = null;
+  resyncCache(id, cachedChunkIds(id));
   return Number(changed) > 0;
 }
 
 /** Thông báo bị thu hồi: ẩn khỏi tìm kiếm nhưng vẫn giữ bản ghi. */
 export function markDeleted(id: string): boolean {
   const changed = run('UPDATE sources SET deleted = 1 WHERE id = ? AND deleted = 0', id).changes;
-  vectorCache = null;
+  resyncCache(id, cachedChunkIds(id));
   return Number(changed) > 0;
 }
 
@@ -351,12 +374,14 @@ function publicName(name: string | null | undefined): string | null {
 }
 
 export function removeSource(id: string): void {
+  const oldChunks = cachedChunkIds(id);
   transaction(() => {
     deleteChunks(id);
     run('DELETE FROM resources WHERE source_id = ?', id);
     run('DELETE FROM sources WHERE id = ?', id);
+    run('DELETE FROM doc_skips WHERE id = ?', id);
   });
-  vectorCache = null;
+  resyncCache(id, oldChunks);
 }
 
 export function listSources(kind: SourceKind, limit = 50, offset = 0, visibility: Visibility = 'all'): SourceRow[] {
@@ -372,6 +397,36 @@ export function listSources(kind: SourceKind, limit = 50, offset = 0, visibility
 
 export function listSourceIds(kind: SourceKind): { id: string; hash: string | null }[] {
   return all('SELECT id, hash FROM sources WHERE kind = ?', kind);
+}
+
+export interface DocumentIndexRow {
+  id: string;
+  hash: string | null;
+  file_size: number | null;
+  file_mtime: number | null;
+  department_id: number | null;
+}
+
+/** Bản tóm tắt mọi tài liệu đã nạp (không kèm nội dung) để lượt quét thư mục so sánh mà không đọc tệp. */
+export function listDocumentIndex(): Map<string, DocumentIndexRow> {
+  const rows = all<DocumentIndexRow>("SELECT id, hash, file_size, file_mtime, department_id FROM sources WHERE kind = 'document'");
+  return new Map(rows.map((r) => [r.id, r]));
+}
+
+/** Tệp có nội dung y như cũ nhưng ngày sửa/kích thước ghi nhận đã khác: chỉ cập nhật dấu vết, không cắt đoạn lại. */
+export function touchSourceFile(id: string, fileSize: number, fileMtime: number): void {
+  run('UPDATE sources SET file_size = ?, file_mtime = ? WHERE id = ?', fileSize, fileMtime, id);
+}
+
+/** Các tệp tài liệu đã biết là không trích được chữ: id → dấu vết (kích thước:ngày sửa) lúc thử. */
+export function listDocSkips(): Map<string, string> {
+  return new Map(all<{ id: string; sig: string }>('SELECT id, sig FROM doc_skips').map((r) => [r.id, r.sig]));
+}
+export function setDocSkip(id: string, sig: string): void {
+  run('INSERT INTO doc_skips(id, sig) VALUES(?, ?) ON CONFLICT(id) DO UPDATE SET sig = excluded.sig', id, sig);
+}
+export function clearDocSkip(id: string): void {
+  run('DELETE FROM doc_skips WHERE id = ?', id);
 }
 
 export function getChunks(sourceId: string): { idx: number; content: string }[] {
@@ -512,6 +567,13 @@ function embeddingText(row: { kind: SourceKind; title: string; sender_name: stri
   return `${header}\n${row.content}`;
 }
 
+const EMBED_BATCH = 16;
+/**
+ * Điều kiện "đoạn chờ embedding": chưa có vector (model NULL) hoặc được embed bằng model khác.
+ * Viết thành ba khoảng trên cột model để SQLite dò thẳng vào index chunks_model thay vì quét cả bảng.
+ */
+const PENDING = '(model IS NULL OR model < ?1 OR model > ?1)';
+
 let embedRun: Promise<number> | null = null;
 let embedAgain = false;
 
@@ -539,6 +601,10 @@ async function runEmbedding(): Promise<number> {
     do {
       embedAgain = false;
       for (;;) {
+        // Hai bước: lấy id qua index chunks_model (không đụng tới các vector đã lưu), rồi mới đọc nội dung.
+        const ids = all<{ id: number }>(`SELECT id FROM chunks WHERE ${PENDING} LIMIT ${EMBED_BATCH}`, embedder.id).map((r) => r.id);
+        if (ids.length === 0) break;
+        const marks = ids.map(() => '?').join(',');
         const batch = all<{
           id: number;
           content: string;
@@ -549,19 +615,33 @@ async function runEmbedding(): Promise<number> {
         }>(
           `SELECT c.id, c.content, s.kind, s.title, s.sender_name, s.ts
            FROM chunks c JOIN sources s ON s.id = c.source_id
-           WHERE c.embedding IS NULL OR c.model IS NOT ?
-           LIMIT 16`,
-          embedder.id,
+           WHERE c.id IN (${marks})`,
+          ...ids,
         );
-        if (batch.length === 0) break;
+        if (batch.length === 0) {
+          // Đoạn mồ côi (không còn nguồn) thì không bao giờ embed được: gỡ đi để vòng lặp không kẹt.
+          run(`DELETE FROM chunks_fts WHERE rowid IN (${marks})`, ...ids);
+          run(`DELETE FROM chunks WHERE id IN (${marks})`, ...ids);
+          continue;
+        }
         const vectors = await embedder.embed(batch.map(embeddingText), 'passage');
+        const written: number[] = [];
         transaction(() => {
           batch.forEach((row, i) => {
-            run('UPDATE chunks SET embedding = ?, model = ? WHERE id = ?', toBlob(vectors[i]!), embedder.id, row.id);
+            // Trong lúc chờ embed, nguồn có thể đã bị sửa và id đoạn được cấp lại cho nội dung khác:
+            // chỉ ghi vector khi đoạn vẫn đúng là nội dung đã embed.
+            const { changes } = run(
+              'UPDATE chunks SET embedding = ?, model = ? WHERE id = ? AND content = ?',
+              toBlob(vectors[i]!),
+              embedder.id,
+              row.id,
+              row.content,
+            );
+            if (Number(changes) > 0) written.push(row.id);
           });
         });
-        done += batch.length;
-        vectorCache = null;
+        done += written.length;
+        cacheEmbedded(written, embedder.id);
       }
     } while (embedAgain);
   } finally {
@@ -571,10 +651,7 @@ async function runEmbedding(): Promise<number> {
 }
 
 export function pendingEmbeddings(): number {
-  const row = get<{ n: number }>(
-    'SELECT COUNT(*) AS n FROM chunks WHERE embedding IS NULL OR model IS NOT ?',
-    getEmbedder().id,
-  );
+  const row = get<{ n: number }>(`SELECT COUNT(*) AS n FROM chunks WHERE ${PENDING}`, getEmbedder().id);
   return row?.n ?? 0;
 }
 
@@ -586,32 +663,89 @@ interface CachedVector {
   departmentId: number | null;
   vec: Float32Array;
 }
+/**
+ * Toàn bộ vector đang tìm được, giữ trong RAM. Nạp từ CSDL ở lần tìm đầu tiên, sau đó được cập nhật
+ * từng phần khi dữ liệu đổi (không nạp lại cả bảng), nên luôn phải khớp với CSDL: mọi chỗ sửa
+ * chunks hoặc sources.deleted / department_id đều phải gọi resyncCache hoặc cacheEmbedded.
+ */
 let vectorCache: CachedVector[] | null = null;
+/** Model của các vector đang nằm trong cache; đổi model là cache hết dùng được. */
+let vectorCacheModel = '';
 
-function loadVectors(): CachedVector[] {
-  if (vectorCache) return vectorCache;
-  const rows = all<{ id: number; kind: SourceKind; department_id: number | null; embedding: Uint8Array }>(
-    `SELECT c.id, s.kind, s.department_id, c.embedding
-     FROM chunks c JOIN sources s ON s.id = c.source_id
-     WHERE c.embedding IS NOT NULL AND c.model = ? AND s.deleted = 0`,
-    getEmbedder().id,
-  );
-  vectorCache = rows.map((r) => ({ chunkId: r.id, kind: r.kind, departmentId: r.department_id, vec: fromBlob(r.embedding) }));
+/** Cache nếu đã nạp và còn đúng model, ngược lại bỏ đi để lần tìm sau nạp lại. */
+function liveCache(): CachedVector[] | null {
+  if (vectorCache && vectorCacheModel !== getEmbedder().id) vectorCache = null;
   return vectorCache;
 }
 
+type VectorRow = { id: number; kind: SourceKind; department_id: number | null; embedding: Uint8Array };
+const VECTOR_SQL = `SELECT c.id, s.kind, s.department_id, c.embedding
+     FROM chunks c JOIN sources s ON s.id = c.source_id
+     WHERE c.embedding IS NOT NULL AND c.model = ? AND s.deleted = 0`;
+const toCached = (r: VectorRow): CachedVector => ({ chunkId: r.id, kind: r.kind, departmentId: r.department_id, vec: fromBlob(r.embedding) });
+
+function loadVectors(): CachedVector[] {
+  const live = liveCache();
+  if (live) return live;
+  const model = getEmbedder().id;
+  const loaded: CachedVector[] = [];
+  // Đọc từng dòng thay vì gom cả bảng vào một mảng rồi mới sao chép, để không tốn gấp đôi RAM.
+  for (const row of db.prepare(VECTOR_SQL).iterate(model)) loaded.push(toCached(row as unknown as VectorRow));
+  vectorCache = loaded;
+  vectorCacheModel = model;
+  return loaded;
+}
+
+/** Id các đoạn của một nguồn đang có thể nằm trong cache; gọi TRƯỚC khi sửa/xoá nguồn. Cache chưa nạp thì khỏi cần. */
+function cachedChunkIds(sourceId: string): number[] {
+  if (!liveCache()) return [];
+  return all<{ id: number }>('SELECT id FROM chunks WHERE source_id = ?', sourceId).map((r) => r.id);
+}
+
+/** Sau khi một nguồn đổi: bỏ các đoạn cũ của nó khỏi cache rồi nạp lại đúng trạng thái hiện tại trong CSDL. */
+function resyncCache(sourceId: string, oldChunkIds: number[]): void {
+  let cache = liveCache();
+  if (!cache) return;
+  if (oldChunkIds.length > 0) {
+    const gone = new Set(oldChunkIds);
+    cache = vectorCache = cache.filter((v) => !gone.has(v.chunkId));
+  }
+  const rows = all<VectorRow>(`${VECTOR_SQL} AND c.source_id = ?`, vectorCacheModel, sourceId);
+  for (const row of rows) cache.push(toCached(row));
+}
+
+/** Các đoạn vừa embed xong: thêm vào cache với phòng ban/trạng thái đọc lại từ CSDL ngay lúc này. */
+function cacheEmbedded(chunkIds: number[], model: string): void {
+  const cache = liveCache();
+  if (!cache || model !== vectorCacheModel || chunkIds.length === 0) return;
+  const rows = all<VectorRow>(`${VECTOR_SQL} AND c.id IN (${chunkIds.map(() => '?').join(',')})`, model, ...chunkIds);
+  for (const row of rows) cache.push(toCached(row));
+}
+
+/** Dùng trong test: các đoạn đang nằm trong cache ("id|loại|phòng ban"), hoặc null nếu cache chưa nạp. */
+export function cachedVectorKeys(): string[] | null {
+  return liveCache()?.map((v) => `${v.chunkId}|${v.kind}|${v.departmentId}`).sort() ?? null;
+}
+
 function vectorSearch(queryVec: Float32Array, scope: Scope, limit: number, visibility: Visibility): number[] {
-  const scored: { id: number; score: number }[] = [];
+  // Chỉ giữ `limit` kết quả tốt nhất (xếp giảm dần) thay vì chấm điểm rồi sắp xếp cả kho.
+  const top: { id: number; score: number }[] = [];
+  let floor = -Infinity;
   for (const item of loadVectors()) {
     if (scope !== 'all' && item.kind !== scope) continue;
     if (!canSee({ department_id: item.departmentId }, visibility)) continue;
     if (item.vec.length !== queryVec.length) continue;
+    const vec = item.vec;
     let dot = 0;
-    for (let i = 0; i < queryVec.length; i++) dot += queryVec[i]! * item.vec[i]!;
-    scored.push({ id: item.chunkId, score: dot });
+    for (let i = 0; i < queryVec.length; i++) dot += queryVec[i]! * vec[i]!;
+    if (top.length === limit && dot <= floor) continue;
+    let at = top.length;
+    while (at > 0 && top[at - 1]!.score < dot) at--;
+    top.splice(at, 0, { id: item.chunkId, score: dot });
+    if (top.length > limit) top.pop();
+    if (top.length === limit) floor = top[limit - 1]!.score;
   }
-  scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, limit).map((s) => s.id);
+  return top.map((s) => s.id);
 }
 
 function keywordSearch(query: string, scope: Scope, limit: number, visibility: Visibility): number[] {

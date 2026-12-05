@@ -53,6 +53,12 @@ Sau đó bot tự xử lý: tin mới, tin được sửa (cập nhật chỉ m�
 
 Chép tệp `.pdf`, `.docx`, `.md`, `.txt`, `.csv`, `.html` vào `data/docs/` (hoặc thư mục đặt ở `DOCS_DIR`), hay tải lên trong tab **Tài liệu công ty** (quản trị viên, hoặc quản lý phòng ban cho phòng ban của mình). Tệp trong thư mục con `data/docs/<mã-phòng-ban>/` thuộc riêng phòng ban đó. Thư mục được quét lại mỗi phút: tệp mới hoặc đã sửa được nạp, tệp bị xoá được gỡ. PDF dạng ảnh scan chưa đọc được.
 
+Với kho lớn (hàng chục nghìn tệp):
+
+- Lượt quét nhận biết tệp đã đổi bằng kích thước và ngày sửa, không mở lại tệp chưa đổi. Tệp bị sửa mà giữ nguyên cả hai thì không được nhận ra; khi đó lưu lại tệp một lần nữa.
+- Chỉ mục không bị gỡ khi thư mục tài liệu biến mất (ổ mạng bị ngắt), khi có thư mục con không đọc được, hoặc khi quá nửa kho (và hơn 20 tài liệu) vắng mặt cùng lúc. Nếu đúng là đã dọn kho, chạy `npm run ingest-docs -- --prune` hoặc gọi `POST /api/admin/rescan`.
+- Embedding ngắt giữa chừng thì lần chạy sau làm tiếp từ chỗ dở.
+
 ## Tài khoản, vai trò và phòng ban
 
 Quyền được kiểm tra ở server cho từng yêu cầu; giao diện chỉ ẩn/hiện nút.
@@ -136,7 +142,7 @@ npm run test:e2e
 - Baileys 7.0.1 có hai lỗi làm điện thoại báo "kiểm tra kết nối và thử lại" khi quét QR: dùng phiên bản WhatsApp Web cũ và không xử lý yêu cầu đổi khoá ghép nối (`companion_reg_refresh`, xem WhiskeySockets/Baileys#2765). `src/whatsapp.ts` đang tự vá cả hai; khi thư viện sửa chính thức thì có thể gỡ phần vá.
 - Nhóm kiểu mới chỉ cho biết mã ẩn danh (LID) của người gửi. Bot tra số điện thoại từ bảng ánh xạ trong phiên WhatsApp, nhưng chỉ lưu ở server để nhắn báo lỗi: số điện thoại không được hiển thị trên web và không đưa cho LLM. Tin lịch sử không kèm tên hiển thị, nên người đăng để trống cho tới khi họ đăng tin mới.
 - WhatsApp chỉ gửi một phần lịch sử gần đây lúc liên kết (với nhóm đã thử là khoảng 7 tuần); thông báo cũ hơn chưa có trong chỉ mục.
-- Tìm vector quét toàn bộ trong RAM: ổn tới vài chục nghìn đoạn, nhiều hơn nên chuyển sang sqlite-vec hoặc một vector DB.
+- Tìm vector quét toàn bộ trong RAM (khoảng 4 KB và 0,6 micro giây cho mỗi đoạn với bge-m3, đo trên Apple M6): 300 nghìn đoạn mất khoảng 0,2 giây mỗi câu hỏi và 1,2 GB RAM. Quá cỡ đó nên chuyển sang sqlite-vec hoặc một vector DB.
 - Phiên đăng nhập web lưu trong RAM, khởi động lại server là phải đăng nhập lại.
 - Một nguồn chỉ thuộc một phòng ban (hoặc dùng chung), chưa gắn được cho nhiều phòng ban cùng lúc. Chỉ nghe một nhóm WhatsApp, nên mọi thông báo mới vào cùng một phân vùng; muốn tách thì quản trị viên chuyển từng tin.
 - Chưa có nhật ký thao tác quản trị, chưa có đăng nhập một lần (SSO) hay xác thực hai bước. Giới hạn tần suất lưu trong RAM.

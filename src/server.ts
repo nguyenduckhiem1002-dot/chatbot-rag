@@ -533,7 +533,8 @@ export async function buildServer() {
 
   app.post('/api/admin/rescan', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
-    return scanDocs();
+    // Quản trị viên chủ động quét lại: cho phép gỡ hàng loạt tài liệu đã bị xoá khỏi thư mục.
+    return scanDocs({ allowMassRemoval: true });
   });
 
   /** Chuyển một thông báo hoặc tài liệu sang phòng ban khác (hoặc về dữ liệu chung). */
