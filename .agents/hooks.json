@@ -1,0 +1,48 @@
+{
+  "harness-session-start": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/session-start.mjs",
+        "timeout": 10
+      }
+    ]
+  },
+  "harness-pre-tool-safety": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/pre-tool-safety.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "harness-post-tool-audit": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/post-tool-audit.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "harness-stop-verify": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/stop-verify.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}
