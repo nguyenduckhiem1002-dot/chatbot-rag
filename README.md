@@ -143,8 +143,21 @@ npm run test:e2e
 - Nhóm kiểu mới chỉ cho biết mã ẩn danh (LID) của người gửi. Bot tra số điện thoại từ bảng ánh xạ trong phiên WhatsApp, nhưng chỉ lưu ở server để nhắn báo lỗi: số điện thoại không được hiển thị trên web và không đưa cho LLM. Tin lịch sử không kèm tên hiển thị, nên người đăng để trống cho tới khi họ đăng tin mới.
 - WhatsApp chỉ gửi một phần lịch sử gần đây lúc liên kết (với nhóm đã thử là khoảng 7 tuần); thông báo cũ hơn chưa có trong chỉ mục.
 - Tìm vector quét toàn bộ trong RAM (khoảng 4 KB và 0,6 micro giây cho mỗi đoạn với bge-m3, đo trên Apple M6): 300 nghìn đoạn mất khoảng 0,2 giây mỗi câu hỏi và 1,2 GB RAM. Quá cỡ đó nên chuyển sang sqlite-vec hoặc một vector DB.
-- Phiên đăng nhập web lưu trong RAM, khởi động lại server là phải đăng nhập lại.
+- Phiên đăng nhập web lưu trong SQLite, khởi động lại server không phải đăng nhập lại.
 - Một nguồn chỉ thuộc một phòng ban (hoặc dùng chung), chưa gắn được cho nhiều phòng ban cùng lúc. Chỉ nghe một nhóm WhatsApp, nên mọi thông báo mới vào cùng một phân vùng; muốn tách thì quản trị viên chuyển từng tin.
 - Chưa có nhật ký thao tác quản trị, chưa có đăng nhập một lần (SSO) hay xác thực hai bước. Giới hạn tần suất lưu trong RAM.
 - Test chống lợi dụng dùng bộ câu tự soạn: qua hết không có nghĩa là không còn cách lách, chỉ là các kiểu phổ biến đã bị chặn. Lớp bảo vệ chắc chắn là việc lọc dữ liệu theo quyền trước khi đưa cho LLM, không phải lời dặn trong prompt.
 - Chỉ nghe một nhóm; video và ghi âm chỉ lấy phần chú thích.
+
+## Giấy phép
+
+Mã nguồn phát hành theo [giấy phép MIT](LICENSE): được dùng, sửa, tích hợp và phân phối lại, kể cả cho mục đích thương mại, miễn là giữ nguyên thông báo bản quyền và giấy phép. Phần mềm được cung cấp nguyên trạng, không kèm bảo hành.
+
+Những phần không thuộc giấy phép MIT của dự án:
+
+- **Tên và logo Casla** (`public/casla-logo.svg`, `public/favicon.svg`, logo nhúng trong `public/index.html`) là nhãn hiệu của chủ sở hữu, chỉ có mặt vì đây là bản triển khai gốc. Khi dùng cho đơn vị khác, hãy thay bằng tên và logo của mình; màu thương hiệu nằm ở `:root` trong `public/styles.css`.
+- **Phông Be Vietnam Pro** trong `public/fonts/` theo giấy phép SIL Open Font License 1.1 (`public/fonts/LICENSE-BeVietnamPro.txt`).
+- **Thư viện phụ thuộc** giữ giấy phép riêng của chúng, phần lớn là MIT, ISC, BSD và Apache-2.0. Hai ngoại lệ cần biết: `libsignal` (Baileys kéo theo) theo GPL-3.0, và `libvips` (đi cùng `sharp` của `@huggingface/transformers`) theo LGPL-3.0. Chạy nội bộ thì không phát sinh nghĩa vụ gì thêm; nếu đóng gói kèm `node_modules` để phân phối cho bên khác (ví dụ một Docker image thương mại) thì phải tuân thủ GPL-3.0 cho phần đó. Không cần WhatsApp thì đặt `WA_ENABLED=false`.
+- **Model embedding** tải về lúc chạy (mặc định `Xenova/bge-m3`) theo giấy phép của từng model.
+
+Việc kết nối WhatsApp qua Baileys vẫn chịu điều khoản dịch vụ của WhatsApp, xem cảnh báo ở mục Liên kết WhatsApp.

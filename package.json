@@ -4,6 +4,11 @@
   "private": true,
   "type": "module",
   "description": "Chatbot RAG: nghe nhóm thông báo WhatsApp + tài liệu công ty, hỏi đáp trên web",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nguyenduckhiem1002-dot/chatbot-rag.git"
+  },
   "engines": {
     "node": ">=24"
   },
@@ -15,7 +20,10 @@
     "test": "node --test test/*.test.ts",
     "test:e2e": "node --env-file-if-exists=.env --test test/e2e/*.e2e.ts",
     "seed-demo": "node --env-file-if-exists=.env src/cli/seed-demo.ts",
-    "reset-admin": "node --env-file-if-exists=.env src/cli/reset-admin.ts"
+    "reset-admin": "node --env-file-if-exists=.env src/cli/reset-admin.ts",
+    "harness:status": "node scripts/harness.ts status",
+    "harness:log": "node scripts/harness.ts log",
+    "harness:check": "node scripts/harness.ts check"
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.5",
