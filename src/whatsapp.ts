@@ -75,12 +75,27 @@ let queue: Promise<void> = Promise.resolve();
 const historyBuffer = new Map<string, WAMessage[]>();
 let historyBuffered = 0;
 
-export function getTargetGroup(): string {
-  return kvGet('wa_group_jid') || config.wa.groupJid;
+/**
+ * Nhóm đang nghe. Lưu trong CSDL (kv `wa_group_jid`) để tiến trình web (ROLE=web) chọn nhóm được cho tiến trình
+ * worker; tiến trình chạy WhatsApp giữ bản sao trong RAM và dò thay đổi định kỳ (xem watchSharedState).
+ */
+let targetGroup = config.wa.groupJid;
+
+export async function readTargetGroup(): Promise<string> {
+  return (await kvGet('wa_group_jid')) || config.wa.groupJid;
 }
 
-export function setTargetGroup(jid: string): void {
-  kvSet('wa_group_jid', jid);
+export function getTargetGroup(): string {
+  return targetGroup;
+}
+
+export async function setTargetGroup(jid: string): Promise<void> {
+  await kvSet('wa_group_jid', jid);
+  applyTargetGroup(jid);
+}
+
+function applyTargetGroup(jid: string): void {
+  targetGroup = jid;
   const buffered = historyBuffer.get(jid) ?? [];
   historyBuffer.clear();
   historyBuffered = 0;
@@ -143,9 +158,9 @@ async function phoneJidFor(jid: string | null | undefined): Promise<string | nul
 /** Tra lại số điện thoại cho những tin đã nạp mà người đăng còn ở dạng mã ẩn danh. */
 async function backfillSenders(): Promise<void> {
   let fixed = 0;
-  for (const lid of listLidSenders()) {
+  for (const lid of await listLidSenders()) {
     const pnJid = await phoneJidFor(lid);
-    if (pnJid) fixed += resolveSender(lid, pnJid);
+    if (pnJid) fixed += await resolveSender(lid, pnJid);
   }
   if (fixed > 0) console.log(`[whatsapp] đã tra được số điện thoại người đăng cho ${fixed} thông báo`);
 }
@@ -223,7 +238,7 @@ async function handleMessage(msg: WAMessage): Promise<void> {
   // Số điện thoại chỉ lưu ở sender_jid để nhắn báo lỗi; tên hiển thị không bao giờ là số điện thoại.
   const senderName = msg.pushName || (msg.key.fromMe ? 'Bot' : null);
   // Tin lịch sử không kèm tên hiển thị; khi người đó đăng tin mới thì điền tên cho cả các tin cũ.
-  if (msg.pushName && senderJid && !msg.key.fromMe) nameSender(senderJid, msg.pushName);
+  if (msg.pushName && senderJid && !msg.key.fromMe) await nameSender(senderJid, msg.pushName);
 
   const id = await ingestAnnouncement({
     messageId: msg.key.id,
@@ -232,7 +247,7 @@ async function handleMessage(msg: WAMessage): Promise<void> {
     ts: toSeconds(msg.messageTimestamp),
     text,
     file,
-    departmentId: whatsappDepartmentId(),
+    departmentId: await whatsappDepartmentId(),
   });
   if (id) {
     waState.ingested++;
@@ -260,7 +275,7 @@ async function refreshGroups(): Promise<void> {
       const picked = pickGroupByName(waState.groups, config.wa.groupName);
       if (picked) {
         console.log(`[whatsapp] tự chọn nhóm "${picked.name}" theo WA_GROUP_NAME`);
-        setTargetGroup(picked.jid);
+        await setTargetGroup(picked.jid);
       } else {
         console.log(`[whatsapp] không tìm được đúng một nhóm tên "${config.wa.groupName}" (WA_GROUP_NAME), cần chọn tay trong tab Quản trị`);
       }
@@ -443,8 +458,8 @@ async function connect(): Promise<void> {
       const id = key.id;
 
       if (update.messageStubType === WAMessageStubType.REVOKE || update.message === null) {
-        enqueueTask(() => {
-          if (revokeAnnouncement(id)) console.log(`[whatsapp] thông báo ${id} đã bị thu hồi, gỡ khỏi chỉ mục`);
+        enqueueTask(async () => {
+          if (await revokeAnnouncement(id)) console.log(`[whatsapp] thông báo ${id} đã bị thu hồi, gỡ khỏi chỉ mục`);
         }, 'lỗi thu hồi thông báo');
         continue;
       }
@@ -452,8 +467,8 @@ async function connect(): Promise<void> {
       const edited = normalizeMessageContent(update.message?.editedMessage?.message ?? undefined);
       if (edited) {
         const text = extractText(edited);
-        enqueueTask(() => {
-          if (editAnnouncement(id, text, toSeconds(update.messageTimestamp))) {
+        enqueueTask(async () => {
+          if (await editAnnouncement(id, text, toSeconds(update.messageTimestamp))) {
             console.log(`[whatsapp] thông báo ${id} đã được sửa, cập nhật chỉ mục`);
           }
         }, 'lỗi cập nhật thông báo');
@@ -470,17 +485,55 @@ async function connect(): Promise<void> {
   });
 }
 
+// ── Trạng thái dùng chung giữa tiến trình worker và các tiến trình web ──
+
+export type SharedWaState = Omit<typeof waState, 'enabled'> & { enabled: boolean; groupJid: string; updatedAt: number };
+
+let sharedTimer: NodeJS.Timeout | null = null;
+let lastPublished = '';
+
+/**
+ * Tiến trình chạy WhatsApp ghi trạng thái (mã QR, kết nối, danh sách nhóm) vào CSDL để tab Quản trị trên
+ * tiến trình web khác đọc được, và dò nhóm được chọn từ tiến trình web.
+ */
+async function syncSharedState(): Promise<void> {
+  const jid = await readTargetGroup();
+  if (jid && jid !== targetGroup) applyTargetGroup(jid);
+  const snapshot = JSON.stringify({ ...waState, groupJid: targetGroup });
+  if (snapshot === lastPublished) return;
+  lastPublished = snapshot;
+  await kvSet('wa_state', JSON.stringify({ ...JSON.parse(snapshot), updatedAt: Date.now() }));
+}
+
+/** Đọc trạng thái WhatsApp do tiến trình worker ghi (dùng ở tiến trình web, ROLE=web). */
+export async function readSharedWaState(): Promise<SharedWaState | null> {
+  const raw = await kvGet('wa_state');
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as SharedWaState;
+  } catch {
+    return null;
+  }
+}
+
 export async function startWhatsApp(): Promise<void> {
   if (!config.wa.enabled) {
     console.log('[whatsapp] đang tắt (WA_ENABLED=false)');
+    await kvSet('wa_state', JSON.stringify({ ...waState, groupJid: '', updatedAt: Date.now() })).catch(() => {});
     return;
   }
   stopped = false;
+  targetGroup = await readTargetGroup();
+  sharedTimer ??= setInterval(() => {
+    syncSharedState().catch((err) => console.error('[whatsapp] không đồng bộ được trạng thái:', (err as Error).message));
+  }, 3000);
   await connect();
 }
 
 export function stopWhatsApp(): void {
   stopped = true;
+  if (sharedTimer) clearInterval(sharedTimer);
+  sharedTimer = null;
   try {
     sock?.end(undefined);
   } catch {

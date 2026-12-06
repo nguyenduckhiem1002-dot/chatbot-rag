@@ -18,21 +18,21 @@ export async function submitReport(input: {
   description: string;
   reporter: string | null;
 }): Promise<ReportResult> {
-  const source = getSource(input.sourceId);
+  const source = await getSource(input.sourceId);
   if (!source || source.deleted) throw new Error('Không tìm thấy nguồn cần báo lỗi');
-  const resource = input.resourceId ? getResource(input.resourceId) : undefined;
+  const resource = input.resourceId ? await getResource(input.resourceId) : undefined;
   if (input.resourceId && (!resource || resource.source_id !== source.id)) {
     throw new Error('Biểu mẫu không thuộc nguồn này');
   }
 
-  const id = addReport({
+  const id = await addReport({
     sourceId: source.id,
     resourceId: resource?.id ?? null,
     description: input.description,
     reporter: input.reporter,
   });
-  const finish = (status: ReportRow['notify_status'], message: string): ReportResult => {
-    setReportStatus(id, status, message);
+  const finish = async (status: ReportRow['notify_status'], message: string): Promise<ReportResult> => {
+    await setReportStatus(id, status, message);
     return { id, status, message };
   };
 
@@ -46,7 +46,7 @@ export async function submitReport(input: {
   if (!target) {
     return finish('stored', 'Đã ghi nhận. Chưa xác định được người phụ trách nên quản trị viên sẽ xử lý.');
   }
-  if (recentlyNotified(source.id, resource?.id ?? null, NOTIFY_COOLDOWN_SECONDS)) {
+  if (await recentlyNotified(source.id, resource?.id ?? null, NOTIFY_COOLDOWN_SECONDS)) {
     return finish('skipped', 'Đã ghi nhận. Người phụ trách đã được báo về lỗi này gần đây.');
   }
   if (waState.connection !== 'open') {

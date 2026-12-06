@@ -17,8 +17,8 @@ const store = await import('../src/store.ts');
 const { closeDb } = store;
 const { looksLikePhone } = await import('../src/text.ts');
 
-after(() => {
-  closeDb();
+after(async () => {
+  await closeDb();
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
@@ -83,28 +83,28 @@ test('mã QR được dựng lại với khoá ghép nối mới, các phần kh
   assert.equal(qrWithSecret('chuoi-la', 'khoaMoi=='), 'chuoi-la');
 });
 
-test('số điện thoại không bao giờ thành tên hiển thị của người đăng', () => {
+test('số điện thoại không bao giờ thành tên hiển thị của người đăng', async () => {
   assert.equal(looksLikePhone('+84 912 345 678'), true);
   assert.equal(looksLikePhone('0912.345.678'), true);
   assert.equal(looksLikePhone('Chị Lan Nhân sự'), false);
   assert.equal(looksLikePhone('Phòng 301'), false);
 
   const base = { kind: 'announcement' as const, title: 'Thông báo', body: 'Nội dung', extracted: '', ts: 1 };
-  store.saveSource({ ...base, id: 'wa:a', senderJid: '111@lid', senderName: '+84912345678' }, []);
-  store.saveSource({ ...base, id: 'wa:b', senderJid: '111@lid', senderName: null }, []);
-  assert.equal(store.getSource('wa:a')?.sender_name, null, 'tên là số điện thoại thì bỏ');
+  await store.saveSource({ ...base, id: 'wa:a', senderJid: '111@lid', senderName: '+84912345678' }, []);
+  await store.saveSource({ ...base, id: 'wa:b', senderJid: '111@lid', senderName: null }, []);
+  assert.equal((await store.getSource('wa:a'))?.sender_name, null, 'tên là số điện thoại thì bỏ');
 
   // Tra được số điện thoại: chỉ đổi JID (để nhắn báo lỗi), tên vẫn trống.
-  assert.deepEqual(store.listLidSenders(), ['111@lid']);
-  assert.equal(store.resolveSender('111@lid', '84912345678@s.whatsapp.net'), 2);
-  assert.equal(store.getSource('wa:a')?.sender_jid, '84912345678@s.whatsapp.net');
-  assert.equal(store.getSource('wa:a')?.sender_name, null);
-  assert.deepEqual(store.listLidSenders(), []);
+  assert.deepEqual(await store.listLidSenders(), ['111@lid']);
+  assert.equal(await store.resolveSender('111@lid', '84912345678@s.whatsapp.net'), 2);
+  assert.equal((await store.getSource('wa:a'))?.sender_jid, '84912345678@s.whatsapp.net');
+  assert.equal((await store.getSource('wa:a'))?.sender_name, null);
+  assert.deepEqual(await store.listLidSenders(), []);
 
   // Người đó đăng tin mới kèm tên hiển thị: điền cho tin cũ; tên là số điện thoại thì không điền.
-  assert.equal(store.nameSender('84912345678@s.whatsapp.net', '+84 912 345 678'), 0);
-  assert.equal(store.nameSender('84912345678@s.whatsapp.net', 'Chị Lan'), 2);
-  assert.equal(store.getSource('wa:b')?.sender_name, 'Chị Lan');
+  assert.equal(await store.nameSender('84912345678@s.whatsapp.net', '+84 912 345 678'), 0);
+  assert.equal(await store.nameSender('84912345678@s.whatsapp.net', 'Chị Lan'), 2);
+  assert.equal((await store.getSource('wa:b'))?.sender_name, 'Chị Lan');
 });
 
 test('toByteSize đọc kích thước tệp an toàn, không rơi về timestamp', () => {

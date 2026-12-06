@@ -15,6 +15,7 @@ process.env.WA_ENABLED = 'false';
 process.env.IMAGE_OCR = 'false';
 process.env.LOGIN_PER_10_MIN = '1000';
 delete process.env.ADMIN_CODE; // để server tự sinh mật khẩu quản trị vào tệp
+process.env.EMBEDDING_DIM = '256';
 
 const { setEmbedder } = await import('../src/embeddings.ts');
 const { tokenize } = await import('../src/text.ts');
@@ -39,6 +40,7 @@ const { buildServer } = await import('../src/server.ts');
 const accounts = await import('../src/accounts.ts');
 const store = await import('../src/store.ts');
 const { prepare } = await import('../src/rag.ts');
+const { db } = await import('../src/db.ts');
 const app = await buildServer();
 
 type Cookies = Record<string, string>;
@@ -82,17 +84,17 @@ let userNSId: number;
 before(async () => {
   admin = (await login('admin', adminPassword())).auth;
   // Khách mặc định bị tắt; các bài dưới đây kiểm tra quyền của khách nên bật lên trước.
-  assert.equal(accounts.guestAccessEnabled(), false, 'CSDL mới: khách phải bị tắt theo mặc định');
+  assert.equal(await accounts.guestAccessEnabled(), false, 'CSDL mới: khách phải bị tắt theo mặc định');
   await post('/api/admin/settings', { guestAccess: true }, admin);
   nhanSu =json(await post('/api/admin/departments', { name: 'Nhân sự' }, admin)).id;
   keToan = json(await post('/api/admin/departments', { name: 'Kế toán' }, admin)).id;
 
   const base = { kind: 'announcement' as const, extracted: '', ts: 1000 };
-  store.saveSource({ ...base, id: 'wa:chung', title: 'Lịch nghỉ lễ', body: 'Toàn công ty nghỉ lễ ngày 2 tháng 9', departmentId: null }, []);
-  store.saveSource({ ...base, id: 'wa:ns', title: 'Bảng lương thưởng', body: 'Bảng lương thưởng quý 4 của phòng nhân sự', departmentId: nhanSu }, [
+  await store.saveSource({ ...base, id: 'wa:chung', title: 'Lịch nghỉ lễ', body: 'Toàn công ty nghỉ lễ ngày 2 tháng 9', departmentId: null }, []);
+  await store.saveSource({ ...base, id: 'wa:ns', title: 'Bảng lương thưởng', body: 'Bảng lương thưởng quý 4 của phòng nhân sự', departmentId: nhanSu }, [
     { kind: 'link', url: 'https://forms.gle/luong-ns', title: 'Form xác nhận lương', isForm: true },
   ]);
-  store.saveSource({ ...base, id: 'wa:kt', title: 'Quyết toán thuế', body: 'Hồ sơ quyết toán thuế và bảng lương thưởng kế toán', departmentId: keToan }, []);
+  await store.saveSource({ ...base, id: 'wa:kt', title: 'Quyết toán thuế', body: 'Hồ sơ quyết toán thuế và bảng lương thưởng kế toán', departmentId: keToan }, []);
   await store.embedPending();
 
   userNSId = json(await post('/api/admin/users', { username: 'lan.ns', name: 'Lan', password: PASSWORD, role: 'user', departments: [nhanSu] }, admin)).id;
@@ -103,7 +105,7 @@ before(async () => {
 
 after(async () => {
   await app.close();
-  store.closeDb();
+  await store.closeDb();
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
@@ -179,7 +181,7 @@ test('quản lý phòng ban chỉ thêm/xoá tài liệu và xem báo lỗi củ
   const ok = await upload(`/api/documents?department=${nhanSu}`, 'Quy trinh tuyen dung.md', '# Quy trình tuyển dụng\nPhỏng vấn hai vòng.', managerNS);
   assert.equal(ok.statusCode, 200, ok.payload);
   assert.ok(fs.existsSync(path.join(docsDir, 'nhan-su', 'Quy trinh tuyen dung.md')), 'tệp nằm trong thư mục của phòng ban');
-  assert.equal(store.getSource('doc:nhan-su/Quy trinh tuyen dung.md')?.department_id, nhanSu);
+  assert.equal((await store.getSource('doc:nhan-su/Quy trinh tuyen dung.md'))?.department_id, nhanSu);
 
   assert.equal((await upload(`/api/documents?department=${keToan}`, 'b.md', 'nội dung', managerNS)).statusCode, 403, 'phòng ban khác');
   assert.equal((await upload('/api/documents', 'c.md', 'nội dung', managerNS)).statusCode, 403, 'dữ liệu chung');
@@ -196,7 +198,7 @@ test('quản lý phòng ban chỉ thêm/xoá tài liệu và xem báo lỗi củ
   assert.equal((await del('/api/documents/' + encodeURIComponent('doc:Noi quy chung.md'), managerNS)).statusCode, 403, 'không xoá được tài liệu chung');
   assert.equal((await del('/api/documents/' + encodeURIComponent('doc:ke-toan/So cai.md'), managerNS)).statusCode, 404, 'không thấy tài liệu phòng khác');
   assert.equal((await del('/api/documents/' + encodeURIComponent('doc:nhan-su/Quy trinh tuyen dung.md'), managerNS)).statusCode, 200);
-  assert.equal(store.getSource('doc:nhan-su/Quy trinh tuyen dung.md'), undefined);
+  assert.equal(await store.getSource('doc:nhan-su/Quy trinh tuyen dung.md'), undefined);
 
   // Báo lỗi: quản lý chỉ thấy của phòng mình, quản trị viên thấy tất cả.
   assert.equal((await post('/api/reports', { sourceId: 'wa:ns', description: 'form lương không mở được' }, userNS)).statusCode, 200);
@@ -241,7 +243,7 @@ test('API key hành động đúng quyền của tài khoản sở hữu', async
   const listed = json(await get('/api/admin/api-keys', admin)) as { id: number; prefix: string }[];
   assert.equal(listed.length, 1);
   assert.ok(!JSON.stringify(listed).includes(created.key), 'danh sách không bao giờ chứa khoá đầy đủ');
-  assert.ok(!JSON.stringify(store.sql.all('SELECT * FROM api_keys')).includes(created.key), 'CSDL chỉ lưu bản băm');
+  assert.ok(!JSON.stringify(await db.all('SELECT * FROM api_keys')).includes(created.key), 'CSDL chỉ lưu bản băm');
 
   // Khoá sai bị từ chối hẳn, không được hạ xuống quyền khách dù khách đang được phép xem.
   assert.equal((await get('/api/v1/announcements', { headers: { authorization: 'Bearer crk_khong-ton-tai' } })).statusCode, 401);
@@ -284,7 +286,7 @@ test('quản lý tài khoản: khoá, đổi mật khẩu, bảo vệ quản tr�
   assert.equal(json(await get('/api/session', managerNS)).user, null, 'xoá tài khoản thì phiên cũng mất');
 });
 
-test('phiên đăng nhập lưu trong SQLite vẫn còn hiệu lực qua lần dựng server mới', async () => {
+test('phiên đăng nhập lưu trong CSDL vẫn còn hiệu lực qua lần dựng server mới', async () => {
   const secondApp = await buildServer();
   try {
     const res = await secondApp.inject({ method: 'GET', url: '/api/session', cookies: admin.cookies });
@@ -302,7 +304,7 @@ test('chuyển phòng ban tài liệu giữ nguyên vector, báo lỗi và trả
   // Đưa tài liệu Kế toán "Noi quy chung.md" đã có từ bài test trước về phòng Nhân sự rồi về lại dữ liệu chung.
   const idKeToan = 'doc:ke-toan/Noi quy chung.md';
   await store.embedPending();
-  assert.equal(store.stats().pendingEmbeddings, 0);
+  assert.equal((await store.stats()).pendingEmbeddings, 0);
 
   const rep = await post('/api/reports', { sourceId: idKeToan, description: 'Tài liệu bị mờ trang 2' }, admin);
   assert.equal(rep.statusCode, 200);
@@ -311,7 +313,7 @@ test('chuyển phòng ban tài liệu giữ nguyên vector, báo lỗi và trả
   assert.equal(moved1.statusCode, 200, moved1.payload);
   const body1 = json(moved1) as { ok: boolean; id: string; departmentId: number | null };
   assert.equal(body1.id, 'doc:nhan-su/Noi quy chung.md');
-  assert.equal(store.stats().pendingEmbeddings, 0, 'không phải embed lại khi chuyển phòng ban');
+  assert.equal((await store.stats()).pendingEmbeddings, 0, 'không phải embed lại khi chuyển phòng ban');
 
   const foundNS = json(await get('/api/v1/search?q=' + encodeURIComponent('Đi làm đúng giờ'), haNS)) as { sourceId: string }[];
   assert.ok(foundNS.some((h) => h.sourceId === body1.id));
@@ -333,7 +335,7 @@ test('từ chối symlink trỏ ra ngoài thư mục tài liệu', async () => {
   fs.writeFileSync(outsideFile, 'bí mật ngoài thư mục');
   fs.symlinkSync(outsideFile, linkPath);
   try {
-    store.saveSource(
+    await store.saveSource(
       {
         id: 'doc:secret-link.txt',
         kind: 'document',
@@ -350,7 +352,7 @@ test('từ chối symlink trỏ ra ngoài thư mục tài liệu', async () => {
     const res = await get('/api/files/' + encodeURIComponent('doc:secret-link.txt'), admin);
     assert.equal(res.statusCode, 404);
   } finally {
-    store.removeSource('doc:secret-link.txt');
+    await store.removeSource('doc:secret-link.txt');
     fs.rmSync(linkPath, { force: true });
     fs.rmSync(outsideFile, { force: true });
   }

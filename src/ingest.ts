@@ -45,6 +45,8 @@ function capExtracted(text: string, label: string): string {
 }
 
 function kickEmbedding(): void {
+  // Tiến trình web không embed (tốn CPU/GPU, làm chậm trả lời): tiến trình worker sẽ nhặt các đoạn đang chờ.
+  if (config.role === 'web') return;
   embedPending().catch((err) => console.error('[embedding] lỗi, sẽ thử lại sau:', (err as Error).message));
 }
 
@@ -103,7 +105,9 @@ export async function ingestAnnouncement(input: AnnouncementInput): Promise<stri
     resources.push({ kind: 'file', url: fileName, title: fileName, isForm: looksLikeFormFile(fileName) });
   }
 
-  saveSource(
+  // Nạp lại một tin đã có (vd lịch sử gửi lại) không được ghi đè phân vùng quản trị viên đã chọn.
+  const known = Boolean(await getSource(id));
+  await saveSource(
     {
       id,
       kind: 'announcement',
@@ -116,8 +120,7 @@ export async function ingestAnnouncement(input: AnnouncementInput): Promise<stri
       filePath,
       fileName,
       fileMime,
-      // Nạp lại một tin đã có (vd lịch sử gửi lại) không được ghi đè phân vùng quản trị viên đã chọn.
-      departmentId: getSource(id) ? undefined : (input.departmentId ?? null),
+      departmentId: known ? undefined : (input.departmentId ?? null),
     },
     resources,
   );
@@ -126,8 +129,8 @@ export async function ingestAnnouncement(input: AnnouncementInput): Promise<stri
 }
 
 /** Người đăng sửa tin: cập nhật nội dung, giữ nguyên tệp đính kèm và thời gian gốc. */
-export function editAnnouncement(messageId: string, newText: string, editedTs: number): boolean {
-  const existing = getSource(announcementId(messageId));
+export async function editAnnouncement(messageId: string, newText: string, editedTs: number): Promise<boolean> {
+  const existing = await getSource(announcementId(messageId));
   if (!existing) return false;
   const text = newText.trim();
   const resources = linkResources(text);
@@ -139,7 +142,7 @@ export function editAnnouncement(messageId: string, newText: string, editedTs: n
       isForm: looksLikeFormFile(existing.file_name),
     });
   }
-  saveSource(
+  await saveSource(
     {
       id: existing.id,
       kind: 'announcement',
@@ -160,7 +163,7 @@ export function editAnnouncement(messageId: string, newText: string, editedTs: n
   return true;
 }
 
-export function revokeAnnouncement(messageId: string): boolean {
+export async function revokeAnnouncement(messageId: string): Promise<boolean> {
   return markDeleted(announcementId(messageId));
 }
 
@@ -195,19 +198,20 @@ interface ScanState {
   departments: Map<string, number | null>;
 }
 
-function newScanState(): ScanState {
-  return { known: listDocumentIndex(), skips: listDocSkips(), departments: new Map() };
+async function newScanState(): Promise<ScanState> {
+  const [known, skips] = await Promise.all([listDocumentIndex(), listDocSkips()]);
+  return { known, skips, departments: new Map() };
 }
 
 /** Thư mục đã cảnh báo "chưa phân loại" trong tiến trình này, để không lặp lại mỗi lượt quét. */
 const warnedUnclassified = new Set<string>();
 
 /** Phòng ban của tài liệu do thư mục con quyết định; tra một lần cho mỗi thư mục trong một lượt quét. */
-function departmentFor(relative: string, state: ScanState): number | null {
+async function departmentFor(relative: string, state: ScanState): Promise<number | null> {
   const top = relative.split(/[\\/]/, 1)[0]!;
   if (top === relative) return null;
   if (!state.departments.has(top)) {
-    const departmentId = departmentIdForDocPath(relative);
+    const departmentId = await departmentIdForDocPath(relative);
     state.departments.set(top, departmentId);
     if (departmentId === UNCLASSIFIED_DEPARTMENT && !warnedUnclassified.has(top)) {
       warnedUnclassified.add(top);
@@ -220,34 +224,35 @@ function departmentFor(relative: string, state: ScanState): number | null {
   return state.departments.get(top)!;
 }
 
-export async function ingestDocumentFile(absPath: string, state: ScanState = newScanState()): Promise<'added' | 'unchanged' | 'empty'> {
+export async function ingestDocumentFile(absPath: string, scanState?: ScanState): Promise<'added' | 'unchanged' | 'empty'> {
+  const state = scanState ?? (await newScanState());
   const relative = path.relative(config.docsDir, absPath);
   const id = documentId(relative);
   const stat = await fs.promises.stat(absPath);
   const size = stat.size;
   const mtime = Math.floor(stat.mtimeMs);
   // Phòng ban của tài liệu do thư mục con quyết định, kể cả khi phòng ban được tạo sau khi tệp đã nạp.
-  const departmentId = departmentFor(relative, state);
+  const departmentId = await departmentFor(relative, state);
   const existing = state.known.get(id);
-  const sameDepartment = () => {
-    if (existing && existing.department_id !== departmentId) setSourceDepartment(id, departmentId);
+  const sameDepartment = async () => {
+    if (existing && existing.department_id !== departmentId) await setSourceDepartment(id, departmentId);
   };
 
   // Kích thước và ngày sửa không đổi thì coi như tệp chưa đổi, không mở tệp ra đọc.
   if (existing && existing.file_size === size && existing.file_mtime === mtime) {
-    sameDepartment();
+    await sameDepartment();
     return 'unchanged';
   }
   const sig = `${size}:${mtime}`;
   if (state.skips.get(id) === sig) return 'empty';
-  const skip = (why: string) => {
-    setDocSkip(id, sig);
+  const skip = async (why: string) => {
+    await setDocSkip(id, sig);
     state.skips.set(id, sig);
     console.warn(`[docs] ${relative}: ${why}. Bỏ qua cho tới khi tệp được sửa.`);
   };
 
   if (size > config.docsMaxFileBytes) {
-    skip(`nặng ${(size / 1024 / 1024).toFixed(0)} MB, vượt giới hạn DOCS_MAX_FILE_MB=${config.docsMaxFileBytes / 1024 / 1024}`);
+    await skip(`nặng ${(size / 1024 / 1024).toFixed(0)} MB, vượt giới hạn DOCS_MAX_FILE_MB=${config.docsMaxFileBytes / 1024 / 1024}`);
     return 'empty';
   }
 
@@ -255,8 +260,8 @@ export async function ingestDocumentFile(absPath: string, state: ScanState = new
   const hash = crypto.createHash('sha1').update(buffer).digest('hex');
   if (existing?.hash === hash) {
     // Nội dung y như cũ (vd tệp được chép lại, hoặc CSDL cũ chưa ghi ngày sửa): chỉ ghi nhận dấu vết mới.
-    touchSourceFile(id, size, mtime);
-    sameDepartment();
+    await touchSourceFile(id, size, mtime);
+    await sameDepartment();
     return 'unchanged';
   }
 
@@ -266,12 +271,12 @@ export async function ingestDocumentFile(absPath: string, state: ScanState = new
     extracted = await extractText(buffer, fileName);
   } catch (err) {
     // Tệp hỏng/khoá mật khẩu: nhớ lại, nếu không mỗi lượt quét (60 giây) lại đọc và phân tích nó lần nữa.
-    skip(`lỗi khi trích chữ (${(err as Error).message})`);
+    await skip(`lỗi khi trích chữ (${(err as Error).message})`);
     return 'empty';
   }
   const text = capExtracted(extracted, relative);
   if (!text.trim()) {
-    skip('không trích được chữ (PDF scan hoặc tệp rỗng?)');
+    await skip('không trích được chữ (PDF scan hoặc tệp rỗng?)');
     return 'empty';
   }
   const title = path.basename(fileName, path.extname(fileName)).replace(/[_]+/g, ' ').trim();
@@ -279,7 +284,7 @@ export async function ingestDocumentFile(absPath: string, state: ScanState = new
     { kind: 'file', url: relative.split(path.sep).join('/'), title: fileName, isForm: looksLikeFormFile(fileName) },
     ...linkResources(text).slice(0, 30),
   ];
-  saveSource(
+  await saveSource(
     {
       id,
       kind: 'document',
@@ -297,7 +302,7 @@ export async function ingestDocumentFile(absPath: string, state: ScanState = new
     },
     resources,
   );
-  if (state.skips.delete(id)) clearDocSkip(id);
+  if (state.skips.delete(id)) await clearDocSkip(id);
   return 'added';
 }
 
@@ -308,6 +313,9 @@ export interface ScanResult {
   /** Số tài liệu vắng mặt trong thư mục nhưng được giữ lại trong chỉ mục vì lượt quét không đáng tin (xem scanDocs). */
   keptMissing: number;
 }
+
+/** Khoá kv mà tiến trình web (ROLE=web) dùng để nhờ tiến trình worker quét lại thư mục tài liệu ('scan' | 'prune'). */
+export const RESCAN_REQUEST_KEY = 'docs_rescan_requested';
 
 /** Gỡ nhiều hơn ngần này tài liệu VÀ quá nửa chỉ mục trong một lượt thì coi là bất thường. */
 const MASS_REMOVAL_MIN = 20;
@@ -326,7 +334,7 @@ async function runScanDocs(opts: { allowMassRemoval: boolean }): Promise<ScanRes
   let keptMissing = 0;
   const rootExists = fs.existsSync(config.docsDir);
   const { files, complete } = rootExists ? await walk(config.docsDir) : { files: [], complete: false };
-  const state = newScanState();
+  const state = await newScanState();
   const seen = new Set<string>();
   for (const file of files) {
     seen.add(documentId(path.relative(config.docsDir, file)));
@@ -355,13 +363,13 @@ async function runScanDocs(opts: { allowMassRemoval: boolean }): Promise<ScanRes
     );
   } else {
     for (const id of missing) {
-      removeSource(id);
+      await removeSource(id);
       removed++;
       // Gỡ hàng loạt: nhường event loop định kỳ để câu hỏi đang chờ không bị đứng theo.
       if (removed % 50 === 0) await new Promise((resolve) => setImmediate(resolve));
     }
     // Tệp rỗng đã bị xoá khỏi thư mục thì cũng thôi nhớ.
-    for (const id of state.skips.keys()) if (!seen.has(id)) clearDocSkip(id);
+    for (const id of state.skips.keys()) if (!seen.has(id)) await clearDocSkip(id);
   }
   if (added > 0) kickEmbedding();
   return { added, removed, total: files.length, keptMissing };

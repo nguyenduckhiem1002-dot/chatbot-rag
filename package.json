@@ -23,9 +23,13 @@
     "reset-admin": "node --env-file-if-exists=.env src/cli/reset-admin.ts",
     "harness:status": "node scripts/harness.ts status",
     "harness:log": "node scripts/harness.ts log",
-    "harness:check": "node scripts/harness.ts check"
+    "harness:check": "node scripts/harness.ts check",
+    "migrate-from-sqlite": "node --env-file-if-exists=.env src/cli/migrate-from-sqlite.ts",
+    "backup": "node --env-file-if-exists=.env src/cli/backup.ts"
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "@electric-sql/pglite-pgvector": "^0.1.1",
     "@fastify/cookie": "^11.1.5",
     "@fastify/multipart": "^10.1.9",
     "@fastify/static": "^11.0.0",
@@ -34,6 +38,7 @@
     "fastify": "^5.12.8",
     "mammoth": "^1.13.0",
     "openai": "^7.69.0",
+    "pg": "^8.23.1",
     "pino": "^10.4.0",
     "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0",
@@ -41,6 +46,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
     "@types/qrcode": "^1.5.6",
     "@types/qrcode-terminal": "^0.12.2",
     "typescript": "^7.0.2"

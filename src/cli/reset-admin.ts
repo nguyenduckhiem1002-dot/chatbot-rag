@@ -3,7 +3,7 @@
 import { adminPasswordFile, resetAdminPassword } from '../accounts.ts';
 import { closeDb } from '../store.ts';
 
-resetAdminPassword();
-closeDb();
+await resetAdminPassword();
+await closeDb();
 console.log(`Đã đặt lại mật khẩu cho tài khoản "admin". Mật khẩu mới nằm trong tệp ${adminPasswordFile}`);
 console.log('Các phiên đăng nhập cũ của tài khoản "admin" đã bị thu hồi ngay lập tức.');

@@ -14,16 +14,16 @@ const now = Math.floor(Date.now() / 1000);
 
 if (process.argv.includes('--clear')) {
   let removed = 0;
-  for (const { id } of listSourceIds('announcement')) {
+  for (const { id } of await listSourceIds('announcement')) {
     if (id.startsWith(announcementId(DEMO_PREFIX))) {
-      removeSource(id);
+      await removeSource(id);
       removed++;
     }
   }
   fs.rmSync(DEMO_DOC, { force: true });
   await scanDocs();
   console.log(`Đã gỡ ${removed} thông báo mẫu và tài liệu mẫu.`);
-  closeDb();
+  await closeDb();
   process.exit(0);
 }
 
@@ -135,5 +135,5 @@ Khoản trên 10 triệu đồng cần Giám đốc duyệt.
 );
 await scanDocs();
 const embedded = await embedPending();
-console.log(`Đã nạp ${announcements.length} thông báo mẫu và 1 tài liệu mẫu (${embedded} đoạn được embed).`, stats());
-closeDb();
+console.log(`Đã nạp ${announcements.length} thông báo mẫu và 1 tài liệu mẫu (${embedded} đoạn được embed).`, await stats());
+await closeDb();

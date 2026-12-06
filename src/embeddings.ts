@@ -81,29 +81,96 @@ function createLocalEmbedder(model: string, dtypeOverride: string): Embedder {
   };
 }
 
-/** Gọi endpoint /embeddings theo chuẩn OpenAI (OpenAI, 9router có provider hỗ trợ embedding, …). */
-function createOpenAIEmbedder(model: string, baseUrl: string, apiKey: string): Embedder {
+/** Lỗi từ dịch vụ embedding; `retryable` = lỗi tạm thời (quá tải, mạng), thử lại có thể được. */
+export class EmbeddingError extends Error {
+  readonly status: number;
+  readonly retryable: boolean;
+  readonly retryAfterMs: number | null;
+  constructor(message: string, status: number, retryable: boolean, retryAfterMs: number | null = null) {
+    super(message);
+    this.status = status;
+    this.retryable = retryable;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function retryAfter(header: string | null): number | null {
+  if (!header) return null;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const at = Date.parse(header);
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : null;
+}
+
+export interface OpenAIEmbedderOptions {
+  retries?: number;
+  timeoutMs?: number;
+  /** Đợi tối thiểu giữa hai lần thử (nhân đôi mỗi lần, có nhiễu ngẫu nhiên). */
+  backoffMs?: number;
+  fetch?: typeof fetch;
+}
+
+/**
+ * Gọi endpoint /embeddings theo chuẩn OpenAI: dịch vụ GPU riêng (Text Embeddings Inference, Infinity, vLLM…),
+ * OpenAI, hoặc router có hỗ trợ embedding.
+ * Lỗi tạm thời (429, 5xx, mất mạng, quá giờ) được thử lại với thời gian chờ tăng dần, tôn trọng Retry-After.
+ * Lỗi do nội dung (400/413/422) ném ra ngay với `retryable = false`; store.ts khi đó embed lại từng đoạn
+ * để chỉ bỏ đúng đoạn hỏng.
+ */
+export function createOpenAIEmbedder(model: string, baseUrl: string, apiKey: string, opts: OpenAIEmbedderOptions = {}): Embedder {
   const url = `${baseUrl.replace(/\/+$/, '')}/embeddings`;
+  const retries = opts.retries ?? config.embedding.retries;
+  const timeoutMs = opts.timeoutMs ?? config.embedding.timeoutMs;
+  const backoffMs = opts.backoffMs ?? 1000;
+  const doFetch = opts.fetch ?? fetch;
+  const profile = profileFor(model);
+
+  async function once(texts: string[]): Promise<Float32Array[]> {
+    let res: Response;
+    try {
+      res = await doFetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+        body: JSON.stringify({ model, input: texts }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      throw new EmbeddingError(`không gọi được dịch vụ embedding: ${(err as Error).message}`, 0, true);
+    }
+    const body = (await res.json().catch(() => null)) as {
+      data?: { index: number; embedding: number[] }[];
+      error?: { message?: string } | string;
+    } | null;
+    if (!res.ok || !body?.data) {
+      const detail = typeof body?.error === 'string' ? body.error : (body?.error?.message ?? 'không rõ');
+      const retryable = res.ok || res.status === 408 || res.status === 429 || res.status >= 500;
+      throw new EmbeddingError(`Embedding API lỗi ${res.status}: ${detail}`, res.status, retryable, retryAfter(res.headers.get('retry-after')));
+    }
+    if (body.data.length !== texts.length) {
+      throw new EmbeddingError(`Embedding API trả ${body.data.length} vector cho ${texts.length} đoạn`, res.status, true);
+    }
+    return [...body.data].sort((a, b) => a.index - b.index).map((d) => l2normalize(Float32Array.from(d.embedding)));
+  }
+
+  async function withRetry(texts: string[]): Promise<Float32Array[]> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await once(texts);
+      } catch (err) {
+        if (!(err instanceof EmbeddingError) || !err.retryable || attempt >= retries) throw err;
+        const wait = err.retryAfterMs ?? backoffMs * 2 ** attempt * (0.75 + Math.random() * 0.5);
+        await sleep(Math.min(wait, 60_000));
+      }
+    }
+  }
+
   return {
     id: `openai:${model}`,
-    async embed(texts) {
+    async embed(texts, kind) {
       if (texts.length === 0) return [];
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({ model, input: texts }),
-        signal: AbortSignal.timeout(60_000),
-      });
-      const body = (await res.json().catch(() => null)) as {
-        data?: { index: number; embedding: number[] }[];
-        error?: { message?: string };
-      } | null;
-      if (!res.ok || !body?.data) {
-        throw new Error(`Embedding API lỗi ${res.status}: ${body?.error?.message ?? 'không rõ'}`);
-      }
-      return [...body.data]
-        .sort((a, b) => a.index - b.index)
-        .map((d) => l2normalize(Float32Array.from(d.embedding)));
+      return withRetry(texts.map(kind === 'query' ? profile.query : profile.passage));
     },
   };
 }
@@ -114,11 +181,7 @@ export function getEmbedder(): Embedder {
   if (current) return current;
   const { provider, model, dtype, baseUrl, apiKey } = config.embedding;
   if (provider === 'openai') {
-    current = createOpenAIEmbedder(
-      model,
-      baseUrl || 'https://api.openai.com/v1',
-      apiKey || process.env.OPENAI_API_KEY || '',
-    );
+    current = createOpenAIEmbedder(model, baseUrl || 'https://api.openai.com/v1', apiKey || process.env.OPENAI_API_KEY || '');
   } else {
     current = createLocalEmbedder(model, dtype);
   }

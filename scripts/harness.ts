@@ -215,6 +215,21 @@ function checkStaticInvariants(): string[] {
     errors.push('src/server.ts phải giữ resolveWithin và trustProxy');
   }
 
+  // CSDL chính là Postgres; node:sqlite chỉ được dùng ở lệnh chuyển dữ liệu từ bản cũ.
+  const srcFiles = fs.readdirSync(path.join(root, 'src'), { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.ts'));
+  for (const file of srcFiles) {
+    if (file.replaceAll('\\', '/') === 'cli/migrate-from-sqlite.ts') continue;
+    if (/from ['"]node:sqlite['"]/.test(fs.readFileSync(path.join(root, 'src', file), 'utf8'))) {
+      errors.push(`src/${file} không được import node:sqlite (CSDL là Postgres qua src/db.ts)`);
+    }
+  }
+
+  // Ghi vector phải kèm điều kiện nội dung để không ghi đè đoạn vừa được sửa.
+  const storeTs = fs.readFileSync(path.join(root, 'src', 'store.ts'), 'utf8');
+  if (!/c\.content\s*=\s*v\.content/.test(storeTs)) {
+    errors.push('src/store.ts: writeVectors phải giữ điều kiện c.content = v.content');
+  }
+
   return errors;
 }
 

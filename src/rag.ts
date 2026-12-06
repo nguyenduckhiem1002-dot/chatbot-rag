@@ -133,22 +133,22 @@ export async function prepare(question: string, history: ChatTurn[], scope: Scop
   const recent =
     scope === 'document'
       ? []
-      : listSources('announcement', RECENT_ANNOUNCEMENTS, 0, visibility).filter((s) => !ranked.includes(s.id));
+      : (await listSources('announcement', RECENT_ANNOUNCEMENTS, 0, visibility)).filter((s) => !ranked.includes(s.id));
 
-  const rows = getSources(ranked);
+  const rows = await getSources(ranked);
   for (const s of recent) rows.set(s.id, s);
   const ids = [...ranked, ...recent.map((s) => s.id)].filter((id) => rows.get(id) && !rows.get(id)!.deleted);
-  const resources = getResources(ids);
+  const resources = await getResources(ids);
 
   const sources: SourceView[] = [];
   const blocks: string[] = [];
-  ids.forEach((id, i) => {
+  for (const [i, id] of ids.entries()) {
     const source = rows.get(id)!;
     const full = indexText(source);
     let content = full;
     if (full.length > FULL_TEXT_LIMIT) {
       const wanted = hitIdx.get(id);
-      const chunks = getChunks(id);
+      const chunks = await getChunks(id);
       let picked: { idx: number; content: string }[];
       if (wanted) {
         const selected = new Set<number>(wanted);
@@ -170,7 +170,7 @@ export async function prepare(question: string, history: ChatTurn[], scope: Scop
     const view = toSourceView(source, i + 1, resources.get(id) ?? [], content);
     sources.push(view);
     blocks.push(renderSource(view, source, content));
-  });
+  }
 
   const context =
     blocks.length > 0

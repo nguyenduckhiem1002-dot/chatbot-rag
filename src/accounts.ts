@@ -2,8 +2,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { config } from './config.ts';
-import { UNCLASSIFIED_DEPARTMENT, kvGet, kvSet, sql, type Visibility } from './store.ts';
+import { db, transaction, type Executor } from './db.ts';
+import { UNCLASSIFIED_DEPARTMENT, kvGet, kvSet, type Visibility } from './store.ts';
 import { stripDiacritics } from './text.ts';
 
 /**
@@ -36,69 +38,41 @@ export class AccountError extends Error {}
 
 const now = () => Math.floor(Date.now() / 1000);
 
-sql.run(`CREATE TABLE IF NOT EXISTS departments (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  slug TEXT NOT NULL UNIQUE,
-  created_at INTEGER NOT NULL
-)`);
-sql.run(`CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  display_name TEXT NOT NULL,
-  password_hash TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('admin', 'manager', 'user')),
-  active INTEGER NOT NULL DEFAULT 1,
-  created_at INTEGER NOT NULL
-)`);
-sql.run(`CREATE TABLE IF NOT EXISTS user_departments (
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
-  PRIMARY KEY (user_id, department_id)
-)`);
-sql.run(`CREATE TABLE IF NOT EXISTS api_keys (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  prefix TEXT NOT NULL,
-  key_hash TEXT NOT NULL UNIQUE,
-  created_at INTEGER NOT NULL,
-  last_used_at INTEGER,
-  revoked INTEGER NOT NULL DEFAULT 0
-)`);
-sql.run(`CREATE TABLE IF NOT EXISTS sessions (
-  token_hash TEXT PRIMARY KEY,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL
-)`);
-sql.run('CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id)');
+/** Lỗi trùng khoá duy nhất của Postgres (hai yêu cầu tạo cùng tên một lúc). */
+const isUniqueViolation = (err: unknown) => (err as { code?: string })?.code === '23505';
 
 // ── Mật khẩu ─────────────────────────────────────────────────────────
 
 const MIN_PASSWORD = 8;
+const scrypt = promisify(crypto.scrypt) as (password: string, salt: Buffer, keylen: number) => Promise<Buffer>;
 
-function hashPassword(password: string): string {
+/** scrypt chạy trong threadpool của libuv: 5.000 người đăng nhập đầu giờ không làm đứng event loop. */
+async function hashPassword(password: string): Promise<string> {
   const salt = crypto.randomBytes(16);
-  const hash = crypto.scryptSync(password, salt, 32);
+  const hash = await scrypt(password, salt, 32);
   return `scrypt$${salt.toString('base64')}$${hash.toString('base64')}`;
 }
 
-function verifyPassword(password: string, stored: string): boolean {
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const [scheme, saltB64, hashB64] = stored.split('$');
   if (scheme !== 'scrypt' || !saltB64 || !hashB64) return false;
   const expected = Buffer.from(hashB64, 'base64');
-  const actual = crypto.scryptSync(password, Buffer.from(saltB64, 'base64'), expected.length);
+  const actual = await scrypt(password, Buffer.from(saltB64, 'base64'), expected.length);
   return crypto.timingSafeEqual(actual, expected);
 }
 
 /** Dùng khi tên đăng nhập không tồn tại, để thời gian phản hồi không tiết lộ điều đó. */
-const DUMMY_HASH = hashPassword(crypto.randomBytes(8).toString('hex'));
+const DUMMY_HASH = (() => {
+  const salt = crypto.randomBytes(16);
+  return `scrypt$${salt.toString('base64')}$${crypto.scryptSync(crypto.randomBytes(8).toString('hex'), salt, 32).toString('base64')}`;
+})();
 
 function checkPassword(password: string): void {
   if (password.length < MIN_PASSWORD) throw new AccountError(`Mật khẩu cần ít nhất ${MIN_PASSWORD} ký tự`);
   if (password.length > 200) throw new AccountError('Mật khẩu quá dài');
 }
+
+const randomPassword = () => crypto.randomBytes(12).toString('base64url');
 
 // ── Phòng ban ────────────────────────────────────────────────────────
 
@@ -122,67 +96,75 @@ export interface DepartmentInfo extends Department {
   sources: number;
 }
 
-export function listDepartments(): DepartmentInfo[] {
-  return sql.all<DepartmentInfo>(
+export async function listDepartments(): Promise<DepartmentInfo[]> {
+  return db.all<DepartmentInfo>(
     `SELECT d.*,
             (SELECT COUNT(*) FROM user_departments ud WHERE ud.department_id = d.id) AS members,
             (SELECT COUNT(*) FROM sources s WHERE s.department_id = d.id AND s.deleted = 0) AS sources
-     FROM departments d ORDER BY d.name COLLATE NOCASE`,
+     FROM departments d ORDER BY lower(d.name)`,
   );
 }
 
-export function getDepartment(id: number): Department | undefined {
-  return sql.get<Department>('SELECT * FROM departments WHERE id = ?', id);
+export async function getDepartment(id: number, ex: Executor = db): Promise<Department | undefined> {
+  if (!Number.isInteger(id)) return undefined;
+  return ex.get<Department>('SELECT * FROM departments WHERE id = ?', id);
 }
 
-export function getDepartmentBySlug(slug: string): Department | undefined {
-  return sql.get<Department>('SELECT * FROM departments WHERE slug = ?', slug);
+export async function getDepartmentBySlug(slug: string): Promise<Department | undefined> {
+  return db.get<Department>('SELECT * FROM departments WHERE slug = ?', slug);
 }
 
 export const departmentDir = (department: Department) => path.join(config.docsDir, department.slug);
 
-export function createDepartment(rawName: unknown): Department {
+export async function createDepartment(rawName: unknown): Promise<Department> {
   const name = cleanName(rawName, 'Tên phòng ban');
   const slug = slugify(name);
   if (!slug) throw new AccountError('Tên phòng ban cần có chữ cái hoặc chữ số');
-  if (sql.get('SELECT 1 FROM departments WHERE name = ? OR slug = ?', name, slug)) throw new AccountError('Đã có phòng ban trùng tên');
-  const { lastInsertRowid } = sql.run('INSERT INTO departments (name, slug, created_at) VALUES (?, ?, ?)', name, slug, now());
-  const department = getDepartment(Number(lastInsertRowid))!;
-  fs.mkdirSync(departmentDir(department), { recursive: true });
+  if (await db.get('SELECT 1 FROM departments WHERE lower(name) = lower(?) OR slug = ?', name, slug)) throw new AccountError('Đã có phòng ban trùng tên');
+  let department: Department;
+  try {
+    department = (await db.get<Department>('INSERT INTO departments (name, slug, created_at) VALUES (?, ?, ?) RETURNING *', name, slug, now()))!;
+  } catch (err) {
+    if (isUniqueViolation(err)) throw new AccountError('Đã có phòng ban trùng tên');
+    throw err;
+  }
+  await fs.promises.mkdir(departmentDir(department), { recursive: true });
   return department;
 }
 
-export function renameDepartment(id: number, rawName: unknown): Department {
-  const department = getDepartment(id);
+export async function renameDepartment(id: number, rawName: unknown): Promise<Department> {
+  const department = await getDepartment(id);
   if (!department) throw new AccountError('Không tìm thấy phòng ban');
   const name = cleanName(rawName, 'Tên phòng ban');
-  if (sql.get('SELECT 1 FROM departments WHERE name = ? AND id <> ?', name, id)) throw new AccountError('Đã có phòng ban trùng tên');
-  sql.run('UPDATE departments SET name = ? WHERE id = ?', name, id);
-  return getDepartment(id)!;
+  if (await db.get('SELECT 1 FROM departments WHERE lower(name) = lower(?) AND id <> ?', name, id)) throw new AccountError('Đã có phòng ban trùng tên');
+  try {
+    return (await db.get<Department>('UPDATE departments SET name = ? WHERE id = ? RETURNING *', name, id))!;
+  } catch (err) {
+    if (isUniqueViolation(err)) throw new AccountError('Đã có phòng ban trùng tên');
+    throw err;
+  }
 }
 
 /**
  * Chỉ xoá được phòng ban trống. Nếu tự chuyển dữ liệu của nó sang "chung" thì tài liệu riêng
  * sẽ thành công khai với mọi người, nên bắt quản trị viên chuyển hoặc xoá dữ liệu trước.
  */
-export function deleteDepartment(id: number): void {
-  const department = getDepartment(id);
+export async function deleteDepartment(id: number): Promise<Department> {
+  const department = await getDepartment(id);
   if (!department) throw new AccountError('Không tìm thấy phòng ban');
-  const sources = sql.get<{ n: number }>('SELECT COUNT(*) AS n FROM sources WHERE department_id = ?', id)?.n ?? 0;
+  const sources = (await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM sources WHERE department_id = ?', id))?.n ?? 0;
   if (sources > 0) throw new AccountError(`Phòng ban còn ${sources} thông báo/tài liệu. Hãy chuyển hoặc xoá chúng trước.`);
-  if (kvGet('wa_department_id') === String(id)) throw new AccountError('Nhóm WhatsApp đang gắn với phòng ban này. Hãy đổi phân vùng của nhóm trước.');
+  if ((await kvGet('wa_department_id')) === String(id)) throw new AccountError('Nhóm WhatsApp đang gắn với phòng ban này. Hãy đổi phân vùng của nhóm trước.');
   const dir = departmentDir(department);
-  if (fs.existsSync(dir) && fs.readdirSync(dir).length > 0) throw new AccountError('Thư mục tài liệu của phòng ban còn tệp. Hãy xoá hoặc chuyển tệp trước.');
-  sql.transaction(() => {
-    sql.run('DELETE FROM user_departments WHERE department_id = ?', id);
-    sql.run('DELETE FROM departments WHERE id = ?', id);
-  });
-  fs.rmSync(dir, { recursive: true, force: true });
+  if (fs.existsSync(dir) && (await fs.promises.readdir(dir)).length > 0) throw new AccountError('Thư mục tài liệu của phòng ban còn tệp. Hãy xoá hoặc chuyển tệp trước.');
+  await db.run('DELETE FROM departments WHERE id = ?', id); // user_departments theo khoá ngoại
+  await fs.promises.rm(dir, { recursive: true, force: true });
+  return department;
 }
 
 /** Chỉ id và tên phòng ban, không đếm thành viên/nguồn: dùng ở /api/session (mỗi lần tải trang). */
-export function listDepartmentNames(): { id: number; name: string }[] {
-  return sql.all<{ id: number; name: string }>('SELECT id, name FROM departments ORDER BY name COLLATE NOCASE');
+export async function listDepartmentNames(): Promise<{ id: number; name: string }[]> {
+  return db.all<{ id: number; name: string }>('SELECT id, name FROM departments ORDER BY lower(name)');
 }
 
 /**
@@ -193,10 +175,10 @@ export function listDepartmentNames(): { id: number; name: string }[] {
  *   nếu đặt DOCS_UNMATCHED_FOLDERS=shared. Mặc định đóng để một thư mục đặt tên tự do (vd "Luong-2026")
  *   không bao giờ tự thành công khai cho mọi tài khoản và cả khách.
  */
-export function departmentIdForDocPath(relativePath: string): number | null {
+export async function departmentIdForDocPath(relativePath: string): Promise<number | null> {
   const parts = relativePath.split(/[\\/]/);
   if (parts.length < 2) return null;
-  const department = getDepartmentBySlug(parts[0]!);
+  const department = await getDepartmentBySlug(parts[0]!);
   if (department) return department.id;
   return config.docsUnmatchedFolders === 'shared' ? null : UNCLASSIFIED_DEPARTMENT;
 }
@@ -211,7 +193,13 @@ interface UserRecord {
   role: Role;
   active: number;
   created_at: number;
+  departments: number[] | null;
 }
+
+/** Tài khoản kèm danh sách phòng ban trong MỘT truy vấn (không N+1 khi liệt kê hàng nghìn người). */
+const USER_SELECT = `SELECT u.*,
+    COALESCE((SELECT array_agg(ud.department_id ORDER BY ud.department_id) FROM user_departments ud WHERE ud.user_id = u.id), '{}') AS departments
+  FROM users u`;
 
 function toUser(record: UserRecord): User {
   return {
@@ -221,18 +209,35 @@ function toUser(record: UserRecord): User {
     role: record.role,
     active: Boolean(record.active),
     created_at: record.created_at,
-    departments: sql
-      .all<{ department_id: number }>('SELECT department_id FROM user_departments WHERE user_id = ? ORDER BY department_id', record.id)
-      .map((r) => r.department_id),
+    departments: (record.departments ?? []).map(Number),
   };
 }
 
-export function listUsers(): User[] {
-  return sql.all<UserRecord>('SELECT * FROM users ORDER BY username COLLATE NOCASE').map(toUser);
+export interface UserQuery {
+  /** Lọc theo tên đăng nhập hoặc tên hiển thị (không phân biệt hoa thường). */
+  query?: string;
+  limit?: number;
+  offset?: number;
 }
 
-export function getUser(id: number): User | undefined {
-  const record = sql.get<UserRecord>('SELECT * FROM users WHERE id = ?', id);
+/** Danh sách tài khoản có phân trang; `total` là tổng số khớp bộ lọc. */
+export async function listUsers(opts: UserQuery = {}): Promise<{ users: User[]; total: number }> {
+  const q = (opts.query ?? '').trim().toLowerCase();
+  const where = q ? ' WHERE lower(u.username) LIKE ? OR lower(u.display_name) LIKE ?' : '';
+  const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  const params = q ? [like, like] : [];
+  const limit = Math.min(Math.max(opts.limit ?? 1000, 1), 5000);
+  const offset = Math.max(opts.offset ?? 0, 0);
+  const [rows, total] = await Promise.all([
+    db.all<UserRecord>(`${USER_SELECT}${where} ORDER BY u.username LIMIT ? OFFSET ?`, ...params, limit, offset),
+    db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM users u${where}`, ...params),
+  ]);
+  return { users: rows.map(toUser), total: total?.n ?? 0 };
+}
+
+export async function getUser(id: number, ex: Executor = db): Promise<User | undefined> {
+  if (!Number.isInteger(id)) return undefined;
+  const record = await ex.get<UserRecord>(`${USER_SELECT} WHERE u.id = ?`, id);
   return record ? toUser(record) : undefined;
 }
 
@@ -249,95 +254,107 @@ function cleanRole(raw: unknown): Role {
   return raw as Role;
 }
 
-function cleanDepartments(raw: unknown): number[] {
+async function cleanDepartments(raw: unknown): Promise<number[]> {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new AccountError('Danh sách phòng ban không hợp lệ');
   const ids = [...new Set(raw.map(Number))];
-  for (const id of ids) if (!Number.isInteger(id) || !getDepartment(id)) throw new AccountError('Phòng ban không tồn tại');
+  if (ids.some((id) => !Number.isInteger(id))) throw new AccountError('Phòng ban không tồn tại');
+  if (ids.length === 0) return [];
+  const found = await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM departments WHERE id = ANY(?::int[])', ids);
+  if ((found?.n ?? 0) !== ids.length) throw new AccountError('Phòng ban không tồn tại');
   return ids;
 }
 
-function setDepartments(userId: number, ids: number[]): void {
-  sql.run('DELETE FROM user_departments WHERE user_id = ?', userId);
-  for (const id of ids) sql.run('INSERT INTO user_departments (user_id, department_id) VALUES (?, ?)', userId, id);
+async function setDepartments(tx: Executor, userId: number, ids: number[]): Promise<void> {
+  await tx.run('DELETE FROM user_departments WHERE user_id = ?', userId);
+  if (ids.length > 0) {
+    await tx.run('INSERT INTO user_departments (user_id, department_id) SELECT ?, unnest(?::int[])', userId, ids);
+  }
 }
 
-export function createUser(input: { username: unknown; displayName?: unknown; password: unknown; role?: unknown; departments?: unknown }): User {
+export async function createUser(input: { username: unknown; displayName?: unknown; password: unknown; role?: unknown; departments?: unknown }): Promise<User> {
   const username = cleanUsername(input.username);
   const password = String(input.password ?? '');
   checkPassword(password);
   const role = cleanRole(input.role ?? 'user');
-  const departments = cleanDepartments(input.departments);
+  const departments = await cleanDepartments(input.departments);
   const displayName = input.displayName ? cleanName(input.displayName, 'Tên hiển thị') : username;
-  if (sql.get('SELECT 1 FROM users WHERE username = ?', username)) throw new AccountError('Tên đăng nhập đã tồn tại');
-  return sql.transaction(() => {
-    const { lastInsertRowid } = sql.run(
-      'INSERT INTO users (username, display_name, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, 1, ?)',
-      username,
-      displayName,
-      hashPassword(password),
-      role,
-      now(),
-    );
-    setDepartments(Number(lastInsertRowid), departments);
-    return getUser(Number(lastInsertRowid))!;
-  });
+  if (await db.get('SELECT 1 FROM users WHERE username = ?', username)) throw new AccountError('Tên đăng nhập đã tồn tại');
+  const passwordHash = await hashPassword(password);
+  try {
+    return await transaction(async (tx) => {
+      const row = await tx.get<{ id: number }>(
+        'INSERT INTO users (username, display_name, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, 1, ?) RETURNING id',
+        username,
+        displayName,
+        passwordHash,
+        role,
+        now(),
+      );
+      await setDepartments(tx, row!.id, departments);
+      return (await getUser(row!.id, tx))!;
+    });
+  } catch (err) {
+    if (isUniqueViolation(err)) throw new AccountError('Tên đăng nhập đã tồn tại');
+    throw err;
+  }
 }
 
-function activeAdminCount(exceptId?: number): number {
-  return (
-    sql.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active = 1 AND id <> ?", exceptId ?? -1)?.n ?? 0
-  );
+async function activeAdminCount(exceptId: number, ex: Executor = db): Promise<number> {
+  return (await ex.get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active = 1 AND id <> ?", exceptId))?.n ?? 0;
 }
 
-export function updateUser(
+export async function updateUser(
   id: number,
   patch: { displayName?: unknown; role?: unknown; active?: unknown; departments?: unknown; password?: unknown },
-): User {
-  const user = getUser(id);
+): Promise<User> {
+  const user = await getUser(id);
   if (!user) throw new AccountError('Không tìm thấy tài khoản');
   const role = patch.role === undefined ? user.role : cleanRole(patch.role);
   const active = patch.active === undefined ? user.active : Boolean(patch.active);
-  if (user.role === 'admin' && user.active && (role !== 'admin' || !active) && activeAdminCount(id) === 0) {
-    throw new AccountError('Phải còn ít nhất một quản trị viên đang hoạt động');
-  }
   const displayName = patch.displayName === undefined ? user.display_name : cleanName(patch.displayName, 'Tên hiển thị');
-  const departments = patch.departments === undefined ? undefined : cleanDepartments(patch.departments);
+  const departments = patch.departments === undefined ? undefined : await cleanDepartments(patch.departments);
   const password = patch.password === undefined || patch.password === '' ? undefined : String(patch.password);
   if (password !== undefined) checkPassword(password);
+  const passwordHash = password === undefined ? undefined : await hashPassword(password);
 
-  return sql.transaction(() => {
-    sql.run('UPDATE users SET display_name = ?, role = ?, active = ? WHERE id = ?', displayName, role, active ? 1 : 0, id);
-    if (password !== undefined) sql.run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(password), id);
-    if (departments) setDepartments(id, departments);
-    return getUser(id)!;
+  return transaction(async (tx) => {
+    // Khoá các quản trị viên lại trong giao dịch: hai yêu cầu hạ quyền cùng lúc không thể cùng thấy "còn 1 admin".
+    await tx.run("SELECT id FROM users WHERE role = 'admin' FOR UPDATE");
+    if (user.role === 'admin' && user.active && (role !== 'admin' || !active) && (await activeAdminCount(id, tx)) === 0) {
+      throw new AccountError('Phải còn ít nhất một quản trị viên đang hoạt động');
+    }
+    await tx.run('UPDATE users SET display_name = ?, role = ?, active = ? WHERE id = ?', displayName, role, active ? 1 : 0, id);
+    if (passwordHash !== undefined) await tx.run('UPDATE users SET password_hash = ? WHERE id = ?', passwordHash, id);
+    if (departments) await setDepartments(tx, id, departments);
+    return (await getUser(id, tx))!;
   });
 }
 
-export function deleteUser(id: number): void {
-  const user = getUser(id);
-  if (!user) throw new AccountError('Không tìm thấy tài khoản');
-  if (user.role === 'admin' && user.active && activeAdminCount(id) === 0) {
-    throw new AccountError('Phải còn ít nhất một quản trị viên đang hoạt động');
-  }
-  sql.transaction(() => {
-    sql.run('DELETE FROM sessions WHERE user_id = ?', id);
-    sql.run('DELETE FROM api_keys WHERE user_id = ?', id);
-    sql.run('DELETE FROM user_departments WHERE user_id = ?', id);
-    sql.run('DELETE FROM users WHERE id = ?', id);
+export async function deleteUser(id: number): Promise<User> {
+  return transaction(async (tx) => {
+    await tx.run("SELECT id FROM users WHERE role = 'admin' FOR UPDATE");
+    const user = await getUser(id, tx);
+    if (!user) throw new AccountError('Không tìm thấy tài khoản');
+    if (user.role === 'admin' && user.active && (await activeAdminCount(id, tx)) === 0) {
+      throw new AccountError('Phải còn ít nhất một quản trị viên đang hoạt động');
+    }
+    // sessions, api_keys, user_departments bị xoá theo khoá ngoại.
+    await tx.run('DELETE FROM users WHERE id = ?', id);
+    return user;
   });
 }
 
-export function changeOwnPassword(id: number, current: string, next: string): void {
-  const record = sql.get<UserRecord>('SELECT * FROM users WHERE id = ?', id);
-  if (!record || !verifyPassword(current, record.password_hash)) throw new AccountError('Mật khẩu hiện tại không đúng');
+export async function changeOwnPassword(id: number, current: string, next: string): Promise<void> {
+  const record = await db.get<{ password_hash: string }>('SELECT password_hash FROM users WHERE id = ?', id);
+  if (!record || !(await verifyPassword(current, record.password_hash))) throw new AccountError('Mật khẩu hiện tại không đúng');
   checkPassword(next);
-  sql.run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(next), id);
+  await db.run('UPDATE users SET password_hash = ? WHERE id = ?', await hashPassword(next), id);
 }
 
-export function verifyLogin(username: string, password: string): User | null {
-  const record = sql.get<UserRecord>('SELECT * FROM users WHERE username = ?', username.trim().toLowerCase());
-  const ok = verifyPassword(password, record?.password_hash ?? DUMMY_HASH);
+export async function verifyLogin(username: string, password: string): Promise<User | null> {
+  const record = await db.get<UserRecord>(`${USER_SELECT} WHERE u.username = ?`, username.trim().toLowerCase());
+  const ok = await verifyPassword(password, record?.password_hash ?? DUMMY_HASH);
   return record && ok && record.active ? toUser(record) : null;
 }
 
@@ -354,55 +371,150 @@ export function canManageDepartment(user: User | null, departmentId: number | nu
   return user.role === 'manager' && departmentId !== null && user.departments.includes(departmentId);
 }
 
+// ── Nhập hàng loạt từ CSV ────────────────────────────────────────────
+
+/** Tách một dòng CSV (dấu phẩy hoặc chấm phẩy, giá trị có thể nằm trong ngoặc kép). */
+function parseCsvLine(line: string, sep: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quoted) {
+      if (ch === '"' && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else if (ch === '"') quoted = false;
+      else cur += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === sep) {
+      out.push(cur);
+      cur = '';
+    } else cur += ch;
+  }
+  out.push(cur);
+  return out.map((v) => v.trim());
+}
+
+export interface ImportResult {
+  created: { line: number; username: string; password?: string }[];
+  skipped: { line: number; username: string; reason: string }[];
+  errors: { line: number; error: string }[];
+}
+
+const IMPORT_MAX_ROWS = 10_000;
+
+/**
+ * Tạo tài khoản hàng loạt từ CSV có dòng tiêu đề. Cột: username (bắt buộc), name, role (user/manager/admin,
+ * mặc định user), departments (slug hoặc tên phòng ban, cách nhau bởi "|"), password (để trống = tự sinh,
+ * trả về MỘT lần trong kết quả). Tài khoản đã tồn tại thì bỏ qua, không sửa.
+ */
+export async function importUsersCsv(csv: string): Promise<ImportResult> {
+  const lines = csv.replace(/^﻿/, '').split(/\r?\n/);
+  const headerLine = lines.findIndex((l) => l.trim() !== '');
+  if (headerLine < 0) throw new AccountError('Tệp CSV trống');
+  const sep = (lines[headerLine]!.match(/;/g)?.length ?? 0) > (lines[headerLine]!.match(/,/g)?.length ?? 0) ? ';' : ',';
+  const header = parseCsvLine(lines[headerLine]!, sep).map((h) => stripDiacritics(h).toLowerCase().replace(/[^a-z]/g, ''));
+  const col = (...names: string[]) => header.findIndex((h) => names.includes(h));
+  const cUser = col('username', 'tendangnhap', 'user', 'login');
+  if (cUser < 0) throw new AccountError('CSV cần cột "username"');
+  const cName = col('name', 'displayname', 'hoten', 'ten', 'tenhienthi');
+  const cRole = col('role', 'vaitro');
+  const cDept = col('departments', 'department', 'phongban');
+  const cPass = col('password', 'matkhau');
+
+  const rows = lines.slice(headerLine + 1).map((l, i) => ({ line: headerLine + i + 2, text: l })).filter((r) => r.text.trim() !== '');
+  if (rows.length > IMPORT_MAX_ROWS) throw new AccountError(`Tối đa ${IMPORT_MAX_ROWS} dòng mỗi lần nhập`);
+
+  const departments = await db.all<Department>('SELECT * FROM departments');
+  const byKey = new Map<string, number>();
+  for (const d of departments) {
+    byKey.set(d.slug, d.id);
+    byKey.set(d.name.toLowerCase(), d.id);
+  }
+
+  const result: ImportResult = { created: [], skipped: [], errors: [] };
+  const seen = new Set<string>();
+  for (const { line, text } of rows) {
+    const cells = parseCsvLine(text, sep);
+    const at = (i: number) => (i >= 0 ? (cells[i] ?? '') : '');
+    try {
+      const username = cleanUsername(at(cUser));
+      if (seen.has(username)) {
+        result.skipped.push({ line, username, reason: 'trùng dòng phía trên' });
+        continue;
+      }
+      seen.add(username);
+      if (await db.get('SELECT 1 FROM users WHERE username = ?', username)) {
+        result.skipped.push({ line, username, reason: 'đã có tài khoản' });
+        continue;
+      }
+      const deptIds = at(cDept)
+        .split('|')
+        .map((d) => d.trim())
+        .filter(Boolean)
+        .map((d) => {
+          const id = byKey.get(d.toLowerCase()) ?? byKey.get(slugify(d));
+          if (id === undefined) throw new AccountError(`không có phòng ban "${d}"`);
+          return id;
+        });
+      const given = at(cPass);
+      const password = given || randomPassword();
+      await createUser({
+        username,
+        displayName: at(cName) || undefined,
+        password,
+        role: (at(cRole) || 'user').toLowerCase(),
+        departments: deptIds,
+      });
+      result.created.push(given ? { line, username } : { line, username, password });
+    } catch (err) {
+      if (!(err instanceof AccountError)) throw err;
+      result.errors.push({ line, error: err.message });
+    }
+  }
+  return result;
+}
+
 // ── Phiên đăng nhập & API key ────────────────────────────────────────
 
 export const SESSION_TTL_SECONDS = 7 * 24 * 3600;
 const KEY_PREFIX = 'crk_';
 const hashToken = (raw: string) => crypto.createHash('sha256').update(raw).digest('hex');
 
-export function createSession(userId: number): string {
+export async function createSession(userId: number): Promise<string> {
   const ts = now();
-  sql.run('DELETE FROM sessions WHERE expires_at <= ?', ts);
   const sid = crypto.randomBytes(24).toString('hex');
-  sql.run(
-    'INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
-    hashToken(sid),
-    userId,
-    ts,
-    ts + SESSION_TTL_SECONDS,
-  );
+  await db.run('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)', hashToken(sid), userId, ts, ts + SESSION_TTL_SECONDS);
+  // Dọn phiên hết hạn thỉnh thoảng thay vì mỗi lần đăng nhập (index sessions_expires giữ việc này rẻ).
+  if (Math.random() < 0.05) await db.run('DELETE FROM sessions WHERE expires_at <= ?', ts);
   return sid;
 }
 
-export function getSessionUser(sid: string): User | null {
+/** Tài khoản của phiên, đọc lại mỗi yêu cầu (khoá tài khoản, đổi vai trò có hiệu lực ngay), trong một truy vấn. */
+export async function getSessionUser(sid: string): Promise<User | null> {
   const tokenHash = hashToken(sid);
-  const row = sql.get<{ user_id: number; expires_at: number }>(
-    'SELECT user_id, expires_at FROM sessions WHERE token_hash = ?',
+  const row = await db.get<UserRecord & { expires_at: number }>(
+    `SELECT x.expires_at, u.*,
+       COALESCE((SELECT array_agg(ud.department_id ORDER BY ud.department_id) FROM user_departments ud WHERE ud.user_id = u.id), '{}') AS departments
+     FROM sessions x JOIN users u ON u.id = x.user_id WHERE x.token_hash = ?`,
     tokenHash,
   );
   if (!row) return null;
-  if (row.expires_at <= now()) {
-    sql.run('DELETE FROM sessions WHERE token_hash = ?', tokenHash);
+  if (row.expires_at <= now() || !row.active) {
+    await db.run('DELETE FROM sessions WHERE token_hash = ?', tokenHash);
     return null;
   }
-  const user = getUser(row.user_id);
-  if (!user?.active) {
-    sql.run('DELETE FROM sessions WHERE token_hash = ?', tokenHash);
-    return null;
-  }
-  return user;
+  return toUser(row);
 }
 
-export function deleteSession(sid: string): void {
-  sql.run('DELETE FROM sessions WHERE token_hash = ?', hashToken(sid));
+export async function deleteSession(sid: string): Promise<void> {
+  await db.run('DELETE FROM sessions WHERE token_hash = ?', hashToken(sid));
 }
 
-export function dropUserSessions(userId: number, exceptSid?: string): void {
-  if (exceptSid) {
-    sql.run('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?', userId, hashToken(exceptSid));
-  } else {
-    sql.run('DELETE FROM sessions WHERE user_id = ?', userId);
-  }
+export async function dropUserSessions(userId: number, exceptSid?: string): Promise<void> {
+  if (exceptSid) await db.run('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?', userId, hashToken(exceptSid));
+  else await db.run('DELETE FROM sessions WHERE user_id = ?', userId);
 }
 
 export interface ApiKeyInfo {
@@ -416,66 +528,108 @@ export interface ApiKeyInfo {
   revoked: number;
 }
 
-export function listApiKeys(): ApiKeyInfo[] {
-  return sql.all<ApiKeyInfo>(
+export async function listApiKeys(): Promise<ApiKeyInfo[]> {
+  return db.all<ApiKeyInfo>(
     `SELECT k.id, k.user_id, u.username, k.name, k.prefix, k.created_at, k.last_used_at, k.revoked
-     FROM api_keys k JOIN users u ON u.id = k.user_id ORDER BY k.created_at DESC`,
+     FROM api_keys k JOIN users u ON u.id = k.user_id ORDER BY k.created_at DESC, k.id DESC`,
   );
 }
 
 /** Khoá chỉ được trả về một lần lúc tạo; CSDL chỉ giữ bản băm. */
-export function createApiKey(userId: number, rawName: unknown): { id: number; key: string; prefix: string } {
-  if (!getUser(userId)) throw new AccountError('Không tìm thấy tài khoản');
+export async function createApiKey(userId: number, rawName: unknown): Promise<{ id: number; key: string; prefix: string }> {
+  if (!(await getUser(userId))) throw new AccountError('Không tìm thấy tài khoản');
   const name = cleanName(rawName, 'Tên khoá');
   const key = KEY_PREFIX + crypto.randomBytes(24).toString('base64url');
   const prefix = key.slice(0, 10);
-  const { lastInsertRowid } = sql.run(
-    'INSERT INTO api_keys (user_id, name, prefix, key_hash, created_at) VALUES (?, ?, ?, ?, ?)',
+  const row = await db.get<{ id: number }>(
+    'INSERT INTO api_keys (user_id, name, prefix, key_hash, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id',
     userId,
     name,
     prefix,
     hashToken(key),
     now(),
   );
-  return { id: Number(lastInsertRowid), key, prefix };
+  return { id: row!.id, key, prefix };
 }
 
-export function revokeApiKey(id: number): boolean {
-  return Number(sql.run('UPDATE api_keys SET revoked = 1 WHERE id = ?', id).changes) > 0;
+export async function revokeApiKey(id: number): Promise<boolean> {
+  if (!Number.isInteger(id)) return false;
+  return (await db.run('UPDATE api_keys SET revoked = 1 WHERE id = ?', id)) > 0;
 }
 
 /** Khoá hợp lệ thì hành động với đúng quyền của tài khoản sở hữu nó. */
-export function authenticateApiKey(key: string): { user: User; keyId: number } | null {
+export async function authenticateApiKey(key: string): Promise<{ user: User; keyId: number } | null> {
   if (!key.startsWith(KEY_PREFIX)) return null;
-  const row = sql.get<{ id: number; user_id: number; last_used_at: number | null }>(
+  const row = await db.get<{ id: number; user_id: number; last_used_at: number | null }>(
     'SELECT id, user_id, last_used_at FROM api_keys WHERE key_hash = ? AND revoked = 0',
     hashToken(key),
   );
   if (!row) return null;
-  const user = getUser(row.user_id);
+  const user = await getUser(row.user_id);
   if (!user?.active) return null;
-  if (!row.last_used_at || now() - row.last_used_at > 60) sql.run('UPDATE api_keys SET last_used_at = ? WHERE id = ?', now(), row.id);
+  if (!row.last_used_at || now() - row.last_used_at > 60) await db.run('UPDATE api_keys SET last_used_at = ? WHERE id = ?', now(), row.id);
   return { user, keyId: row.id };
+}
+
+// ── Đếm lần đăng nhập sai (dùng chung cho mọi tiến trình web) ────────
+
+/**
+ * Đếm lần THẤT BẠI (đăng nhập sai, nhập sai mật khẩu hiện tại) theo khoá trong một cửa sổ thời gian, lưu trong
+ * CSDL để chạy nhiều tiến trình web sau load balancer vẫn chung một bộ đếm. Lần thành công không bị tính,
+ * nên cả văn phòng đăng nhập sau một NAT/proxy không tự khoá lẫn nhau.
+ */
+export function failureCounter(prefix: string, max: number, windowSeconds: number) {
+  const key = (k: string) => `${prefix}:${k}`;
+  return {
+    async blocked(k: string): Promise<boolean> {
+      const row = await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM login_failures WHERE key = ? AND at > ?', key(k), now() - windowSeconds);
+      return (row?.n ?? 0) >= max;
+    },
+    async fail(k: string): Promise<void> {
+      await db.run('INSERT INTO login_failures (key, at) VALUES (?, ?)', key(k), now());
+      if (Math.random() < 0.05) await db.run('DELETE FROM login_failures WHERE at <= ?', now() - 24 * 3600);
+    },
+    async reset(k: string): Promise<void> {
+      await db.run('DELETE FROM login_failures WHERE key = ?', key(k));
+    },
+  };
 }
 
 // ── Cài đặt chung ────────────────────────────────────────────────────
 
-/** Khách chưa đăng nhập có được hỏi đáp trên dữ liệu chung không (mặc định: có). */
+/**
+ * Giá trị cài đặt đọc ở MỌI yêu cầu (khách có được vào không…): giữ trong RAM vài giây thay vì hỏi CSDL mỗi
+ * lần. Tiến trình đổi cài đặt thấy ngay; tiến trình web khác thấy sau tối đa SETTING_TTL_MS.
+ */
+const SETTING_TTL_MS = 5000;
+const settingCache = new Map<string, { value: string | undefined; at: number }>();
+async function setting(key: string): Promise<string | undefined> {
+  const hit = settingCache.get(key);
+  if (hit && Date.now() - hit.at < SETTING_TTL_MS) return hit.value;
+  const value = await kvGet(key);
+  settingCache.set(key, { value, at: Date.now() });
+  return value;
+}
+async function setSetting(key: string, value: string): Promise<void> {
+  await kvSet(key, value);
+  settingCache.set(key, { value, at: Date.now() });
+}
+
 /**
  * Khách (chưa đăng nhập) được hỏi trên dữ liệu chung hay không. Mặc định TẮT: chỉ bật khi quản trị viên
  * chủ động bật trong tab Quản trị, để máy chủ mở ra mạng nội bộ không vô tình cho người ngoài đọc dữ liệu.
  */
-export const guestAccessEnabled = () => kvGet('guest_access') === '1';
-export const setGuestAccess = (enabled: boolean) => kvSet('guest_access', enabled ? '1' : '0');
+export const guestAccessEnabled = async () => (await setting('guest_access')) === '1';
+export const setGuestAccess = (enabled: boolean) => setSetting('guest_access', enabled ? '1' : '0');
 
 /** Phòng ban nhận các thông báo từ nhóm WhatsApp (null = dữ liệu chung). */
-export function whatsappDepartmentId(): number | null {
-  const id = Number(kvGet('wa_department_id'));
-  return id && getDepartment(id) ? id : null;
+export async function whatsappDepartmentId(): Promise<number | null> {
+  const id = Number(await setting('wa_department_id'));
+  return id && (await getDepartment(id)) ? id : null;
 }
-export function setWhatsappDepartment(id: number | null): void {
-  if (id !== null && !getDepartment(id)) throw new AccountError('Phòng ban không tồn tại');
-  kvSet('wa_department_id', id === null ? '' : String(id));
+export async function setWhatsappDepartment(id: number | null): Promise<void> {
+  if (id !== null && !(await getDepartment(id))) throw new AccountError('Phòng ban không tồn tại');
+  await setSetting('wa_department_id', id === null ? '' : String(id));
 }
 
 // ── Tài khoản quản trị đầu tiên ──────────────────────────────────────
@@ -486,8 +640,8 @@ export const adminPasswordFile = path.join(config.dataDir, 'admin-code.txt');
  * Lần chạy đầu chưa có tài khoản nào: tạo "admin" với mật khẩu lấy từ ADMIN_CODE,
  * hoặc từ data/admin-code.txt (tự sinh nếu chưa có).
  */
-export function ensureBootstrapAdmin(): { created: boolean; passwordSource: 'env' | 'file' | null } {
-  if (sql.get('SELECT 1 FROM users LIMIT 1')) return { created: false, passwordSource: null };
+export async function ensureBootstrapAdmin(): Promise<{ created: boolean; passwordSource: 'env' | 'file' | null }> {
+  if (await db.get('SELECT 1 FROM users LIMIT 1')) return { created: false, passwordSource: null };
   let password = config.web.adminCode;
   let passwordSource: 'env' | 'file' = 'env';
   if (password.length < MIN_PASSWORD) {
@@ -495,7 +649,13 @@ export function ensureBootstrapAdmin(): { created: boolean; passwordSource: 'env
     password = readAdminFile() ?? writeAdminFile();
     if (password.length < MIN_PASSWORD) password = writeAdminFile();
   }
-  createUser({ username: 'admin', displayName: 'Quản trị viên', password, role: 'admin' });
+  try {
+    await createUser({ username: 'admin', displayName: 'Quản trị viên', password, role: 'admin' });
+  } catch (err) {
+    // Tiến trình web khác vừa tạo trước (khởi động cùng lúc): không phải lỗi.
+    if (err instanceof AccountError && (await db.get('SELECT 1 FROM users LIMIT 1'))) return { created: false, passwordSource: null };
+    throw err;
+  }
   return { created: true, passwordSource };
 }
 
@@ -508,20 +668,20 @@ function readAdminFile(): string | null {
 }
 
 function writeAdminFile(): string {
-  const password = crypto.randomBytes(12).toString('base64url');
+  const password = randomPassword();
   fs.mkdirSync(config.dataDir, { recursive: true });
   fs.writeFileSync(adminPasswordFile, password + '\n', { mode: 0o600 });
   return password;
 }
 
 /** Đặt lại mật khẩu của "admin" (tạo lại nếu đã bị xoá) và ghi mật khẩu mới vào data/admin-code.txt. */
-export function resetAdminPassword(): void {
+export async function resetAdminPassword(): Promise<void> {
   const password = writeAdminFile();
-  const existing = sql.get<{ id: number }>("SELECT id FROM users WHERE username = 'admin'");
+  const existing = await db.get<{ id: number }>("SELECT id FROM users WHERE username = 'admin'");
   if (existing) {
-    sql.run("UPDATE users SET password_hash = ?, role = 'admin', active = 1 WHERE id = ?", hashPassword(password), existing.id);
-    dropUserSessions(existing.id);
+    await db.run("UPDATE users SET password_hash = ?, role = 'admin', active = 1 WHERE id = ?", await hashPassword(password), existing.id);
+    await dropUserSessions(existing.id);
   } else {
-    createUser({ username: 'admin', displayName: 'Quản trị viên', password, role: 'admin' });
+    await createUser({ username: 'admin', displayName: 'Quản trị viên', password, role: 'admin' });
   }
 }

@@ -2,7 +2,7 @@
 
 ## Trạng thái hiện tại
 
-- **Giai đoạn**: Đã hoàn tất các bản vá ổn định, bảo mật & xây dựng Agent Harness.
+- **Giai đoạn**: Đã chuyển kiến trúc sang Postgres + pgvector, tách web/worker, embedding qua máy GPU; chưa commit.
 - **Kiểm tra gần nhất**: `npm run harness:check` (typecheck + toàn bộ unit/integration & harness tests).
 
 ## Đang làm
@@ -10,6 +10,16 @@
 - (Chưa có việc đang dở; chọn từ Hàng đợi bên dưới để bắt đầu.)
 
 ## Đã hoàn thành
+
+- [x] **2026-12-06** — Thay đổi kiến trúc cho 5.000 người dùng / hàng trăm GB (`architecture-postgres`), thêm `test/architecture.test.ts` (9 test):
+  - CSDL: `src/db.ts` (Postgres qua `pg` khi có `DATABASE_URL`, PGlite + pgvector khi không), migration có phiên bản + khoá advisory; `store.ts`/`accounts.ts`/... chuyển sang async, bỏ cache vector trong RAM.
+  - Tìm kiếm: HNSW `halfvec` lọc quyền trên bản sao cột của `chunks` (`iterative_scan`), tsvector không dấu (khớp đủ âm tiết, rồi cặp âm tiết), RRF; test EXPLAIN đảm bảo dùng HNSW.
+  - Tiến trình: `ROLE=all|web|worker`; web nhờ worker quét lại qua kv; trạng thái WhatsApp chia sẻ qua kv; đếm đăng nhập sai trong CSDL; scrypt bất đồng bộ.
+  - Embedding GPU (OpenAI-compatible): batch, song song, thử lại 408/429/5xx + `Retry-After`, đoạn bị từ chối không kẹt hàng chờ.
+  - LLM: `Semaphore` (`LLM_MAX_CONCURRENT`, `LLM_QUEUE_MAX`, `LLM_QUEUE_TIMEOUT_SECONDS`) → 503 + `Retry-After`; `LLM_MAX_TOKENS`; ngắt luồng im lặng 45 giây.
+  - Quản trị: nhật ký `audit_log` + mục Nhật ký trong tab Quản trị; nhập tài khoản từ CSV (giao diện + API); tìm và phân trang tài khoản; hiện hàng đợi LLM.
+  - Vận hành: `npm run backup` (pg_dump / nén PGlite), `npm run migrate-from-sqlite` (giữ vector; đã thử với dữ liệu SQLite cũ thật), hướng dẫn systemd/pm2 trong README; harness kiểm thêm "không import node:sqlite" và điều kiện `c.content = v.content`.
+  - Chưa làm: benchmark trên kho hàng chục triệu đoạn; SSO (người dùng chưa cần).
 
 - [x] **2026-12-06** — Sửa nhóm lỗi nhanh từ review scale (không đổi kiến trúc), thêm `test/hardening.test.ts` (10 test):
   - Bảo mật: thư mục cấp 1 không trùng phòng ban → "chưa phân loại" (`UNCLASSIFIED_DEPARTMENT = -1`, chỉ quản trị viên thấy; `DOCS_UNMATCHED_FOLDERS=shared` để giữ hành vi cũ); khách tắt theo mặc định; `search()` kiểm quyền lại trên CSDL ở bước cuối; cache vector tự nạp lại khi `PRAGMA data_version` đổi (tiến trình khác ghi CSDL).
@@ -35,19 +45,21 @@
 
 ### Từ review scale 2026-12-05 — thay đổi kiến trúc (cần quyết định trước)
 
-- [ ] Thay quét vector tuyến tính trong RAM bằng chỉ mục ANN có lọc quyền (pgvector / Qdrant); sửa câu MATCH FTS5 (OR mọi âm tiết khớp gần 100% kho).
-- [ ] Tách embedding khỏi tiến trình web (dịch vụ embedding GPU hoặc worker thread); tách worker nạp tài liệu khỏi web.
-- [ ] SSO/OIDC + ánh xạ nhóm sang phòng ban; ACL nhiều-nhiều; audit log; sao lưu/khôi phục; migration có phiên bản.
-- [ ] Giới hạn đồng thời + hàng đợi cho LLM; xác định năng lực thật của cổng LLM cho 5.000 người.
+- [x] Chỉ mục ANN có lọc quyền (pgvector HNSW); tìm từ khoá không còn OR mọi âm tiết. (2026-12-06)
+- [x] Tách embedding (máy GPU) và worker nạp tài liệu khỏi tiến trình web. (2026-12-06)
+- [x] Audit log; sao lưu/khôi phục; migration có phiên bản; giới hạn đồng thời + hàng đợi cho LLM. (2026-12-06)
+- [ ] SSO/OIDC + ánh xạ nhóm sang phòng ban (người dùng chưa cần, đang dùng tài khoản nội bộ + nhập CSV); ACL nhiều-nhiều.
+- [ ] Benchmark trên Postgres thật với vài triệu đến hàng chục triệu đoạn (độ trễ HNSW có lọc phòng ban nhỏ, thời gian embed toàn kho trên GPU); xác định năng lực thật của cổng LLM cho 5.000 người.
 
 ### Khác
 
 - [ ] Hỗ trợ trích xuất nội dung `.xlsx` và OCR PDF scan (tận dụng `describeImage` khi `extractText` ra rỗng).
 - [ ] Kiểm thử thực tế trên nhóm WhatsApp thật: tin mới realtime, sửa/thu hồi tin, và gửi tin nhắn báo lỗi trực tiếp.
-- [ ] Bổ sung audit log cho các thao tác quản trị (`/api/admin/*`) và phân trang `GET /api/documents`.
+- [ ] Phân trang `GET /api/documents` (audit log đã xong 2026-12-06).
 - [ ] Thêm `npm run test:e2e` vào pipeline kiểm tra định kỳ khi có 9router/LLM chạy sẵn.
 
 ## Ghi chú kỹ thuật / Rủi ro
 
 - `npm run test:e2e` cần LLM thật (mặc định 9router tại `localhost:20128`) và model `Xenova/bge-m3` trong `data/models/`.
-- Không chạy test trực tiếp vào `data/wa-auth/` hay `data/app.db` thật.
+- Không chạy test trực tiếp vào `data/wa-auth/`, `data/app.db` hay `data/pgdata` thật.
+- Giới hạn `CHAT_PER_MINUTE` vẫn đếm trong RAM từng bản web (N bản web → tối đa N lần).

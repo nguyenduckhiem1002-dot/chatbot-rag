@@ -4,7 +4,7 @@ Bot liên kết với một số WhatsApp, nghe **nhóm thông báo của Commun
 
 ```
 Nhóm thông báo WhatsApp ──(Baileys, linked device)──┐
-                                                    ├─► ingest ─► SQLite (văn bản + vector + FTS) ─► tìm kiếm lai ─► LLM ─► Web chat
+                                                    ├─► ingest ─► Postgres + pgvector (văn bản + vector + FTS) ─► tìm kiếm lai ─► LLM ─► Web chat
 Thư mục tài liệu công ty (pdf, docx, md, txt) ──────┘                         │
                                                           Báo lỗi biểu mẫu ◄──┘──► nhắn WhatsApp riêng cho người đăng
 ```
@@ -33,7 +33,8 @@ Cấu hình nằm trong `.env` (chép từ `.env.example`). Mặc định không
 | --- | --- |
 | LLM trả lời | `ag/gemini-4-hydrogen` qua 9router tại `http://localhost:20128/v1`, khoá lấy từ biến `NINEROUTER_API_KEY` |
 | Embedding | `Xenova/bge-m3` chạy ngay trên máy bằng CPU, lần đầu tải ~560MB (9router hiện không có provider nào hỗ trợ embedding) |
-| Dữ liệu | thư mục `data/` (SQLite, tệp đính kèm, phiên WhatsApp, model) |
+| Cơ sở dữ liệu | Postgres nhúng (PGlite + pgvector) trong `data/pgdata`, không cần cài gì; chỉ để chạy thử, dùng thật thì đặt `DATABASE_URL` (xem mục Triển khai cho doanh nghiệp) |
+| Dữ liệu khác | thư mục `data/` (tệp đính kèm, phiên WhatsApp, model) |
 
 Đổi sang LLM khác: sửa `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` (mọi endpoint kiểu OpenAI đều dùng được). Đổi embedding sang API: `EMBEDDING_PROVIDER=openai` cùng `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, `EMBEDDING_MODEL`; các đoạn cũ tự được embed lại.
 
@@ -74,12 +75,103 @@ Quyền được kiểm tra ở server cho từng yêu cầu; giao diện chỉ 
 **Phòng ban là phân vùng dữ liệu.** Mỗi thông báo hoặc tài liệu thuộc đúng một phòng ban, hoặc là dữ liệu *dùng chung* (ai cũng thấy). Việc lọc nằm ngay trong câu truy vấn tìm kiếm, nên trợ lý không bao giờ nhận được đoạn văn mà người hỏi không được thấy, và không thể bị dụ kể ra.
 
 - **Tài khoản quản trị đầu tiên** tên `admin`, được tạo khi hệ thống chưa có tài khoản nào. Mật khẩu lấy từ `ADMIN_CODE`; nếu để trống, server tự sinh và lưu ở `data/admin-code.txt`. Quên mật khẩu: `npm run reset-admin`.
-- **Tab Quản trị** (chỉ quản trị viên): thêm/đổi tên/xoá phòng ban; tạo tài khoản, đặt vai trò và phòng ban, đặt lại mật khẩu, khoá hoặc xoá tài khoản; tạo và thu hồi khoá API; chọn phòng ban cho thông báo từ nhóm WhatsApp; chuyển từng thông báo/tài liệu sang phân vùng khác; bật/tắt quyền của khách.
+- **Tab Quản trị** (chỉ quản trị viên): thêm/đổi tên/xoá phòng ban; tạo tài khoản, đặt vai trò và phòng ban, đặt lại mật khẩu, khoá hoặc xoá tài khoản; tạo và thu hồi khoá API; chọn phòng ban cho thông báo từ nhóm WhatsApp; chuyển từng thông báo/tài liệu sang phân vùng khác; bật/tắt quyền của khách; xem **nhật ký quản trị** (ai làm gì, lúc nào, từ IP nào; không bao giờ ghi mật khẩu hay khoá).
+- **Nhập tài khoản hàng loạt**: tab Quản trị → Tài khoản → **Nhập từ CSV** (hoặc `POST /api/admin/users/import` với thân `text/csv` hay `{ "csv": "..." }`). Dòng đầu là tiêu đề, phân cách bằng `,` hoặc `;`, tên cột tiếng Anh hay tiếng Việt đều được:
+
+  ```csv
+  username,name,role,departments,password
+  lan.nguyen,Nguyễn Lan,user,ke-toan,
+  minh.tran,Trần Minh,manager,ke-toan|nhan-su,
+  ```
+
+  `role` là `user` (mặc định), `manager` hoặc `admin`; `departments` là mã hoặc tên phòng ban, nhiều phòng ban cách nhau bằng `|`. Để trống `password` thì hệ thống tự sinh và chỉ hiện **một lần** trong kết quả (có nút tải danh sách về). Tài khoản đã có thì bỏ qua, không sửa. Tối đa 10.000 dòng mỗi lần.
 - **Tài liệu theo phòng ban**: mỗi phòng ban có một thư mục con `data/docs/<mã-phòng-ban>/` (tạo sẵn khi thêm phòng ban). Tệp nằm trong thư mục con thuộc phòng ban đó, tệp nằm ngay trong `data/docs/` là dùng chung. Tệp trong thư mục cấp 1 không trùng mã phòng ban nào là **chưa phân loại**: chỉ quản trị viên thấy, cho tới khi tạo phòng ban có mã trùng tên thư mục hoặc chuyển tệp đi (đặt `DOCS_UNMATCHED_FOLDERS=shared` để coi chúng là dùng chung như phiên bản cũ).
 - **Khách**: mặc định tắt, mọi người phải đăng nhập. Bật trong tab Quản trị thì ai mở được trang cũng hỏi được trên dữ liệu dùng chung.
 - Mật khẩu lưu dạng băm scrypt. Luôn phải còn ít nhất một quản trị viên đang hoạt động. Đổi mật khẩu hoặc khoá tài khoản thì các phiên đang mở của người đó mất hiệu lực.
 - Mặc định server chỉ nghe ở `127.0.0.1`. Để đồng nghiệp trong mạng nội bộ truy cập, đặt `HOST=0.0.0.0`; khi đó nên tắt quyền của khách và đặt sau một proxy có HTTPS (cookie phiên và khoá API đi qua HTTP thường thì đọc trộm được).
 - Cấu hình hệ thống (model, khoá LLM, thư mục dữ liệu) chỉ nằm trong `.env` trên máy chủ, không chỉnh được từ web.
+
+## Triển khai cho doanh nghiệp
+
+Bản chạy thử (không đặt `DATABASE_URL`) dùng Postgres nhúng trong một tiến trình: đủ cho vài chục người. Với hàng nghìn người dùng và kho tài liệu hàng trăm GB, dùng Postgres thật, máy GPU cho embedding và tách tiến trình web/worker.
+
+### 1. Postgres + pgvector
+
+Cần Postgres 15 trở lên và extension [pgvector](https://github.com/pgvector/pgvector) 0.8 trở lên (gói `postgresql-16-pgvector` trên Debian/Ubuntu). Tạo CSDL và bật extension một lần bằng tài khoản quản trị Postgres:
+
+```bash
+sudo -u postgres psql -c "CREATE USER chatbot PASSWORD 'đổi-mật-khẩu-này'" -c "CREATE DATABASE chatbot OWNER chatbot" -d postgres
+```
+
+```bash
+sudo -u postgres psql -d chatbot -c "CREATE EXTENSION IF NOT EXISTS vector"
+```
+
+Rồi đặt trong `.env`: `DATABASE_URL=postgres://chatbot:<mật khẩu>@127.0.0.1:5432/chatbot`. Bảng và chỉ mục (HNSW cho vector, GIN cho từ khoá) được tạo tự động lúc khởi động. Chỉ mục vector dùng kiểu `halfvec` (nửa độ chính xác): mỗi đoạn tốn khoảng 2 KB cho vector, 10 triệu đoạn khoảng 20 GB cộng chỉ mục; nên để Postgres trên SSD và đặt `shared_buffers`/`effective_cache_size` theo RAM máy.
+
+**Chuyển từ bản cũ (SQLite `data/app.db`)**: dừng server, đặt `DATABASE_URL`, rồi chạy `npm run migrate-from-sqlite` (hoặc `-- --from đường/dẫn/app.db`). Lệnh giữ nguyên tài khoản, phòng ban, báo lỗi và vector đã embed nên không phải embed lại; chỉ chạy vào CSDL còn trống.
+
+### 2. Embedding trên máy GPU
+
+Chạy một máy chủ embedding kiểu OpenAI trên máy GPU, ví dụ [Text Embeddings Inference](https://github.com/huggingface/text-embeddings-inference) hoặc [Infinity](https://github.com/michaelfeil/infinity) với model `BAAI/bge-m3`, rồi đặt:
+
+```dotenv
+EMBEDDING_PROVIDER=openai
+EMBEDDING_MODEL=BAAI/bge-m3
+EMBEDDING_BASE_URL=http://<máy-gpu>:8080/v1
+EMBEDDING_DIM=1024
+EMBEDDING_BATCH=32
+EMBEDDING_CONCURRENCY=4
+```
+
+`EMBEDDING_MODEL` phải đúng tên model máy chủ nhận. Lỗi 429/5xx/mạng được thử lại (`EMBEDDING_RETRIES`, tôn trọng `Retry-After`); đoạn bị máy chủ từ chối hẳn (vd quá dài) được đánh dấu bỏ qua để không kẹt hàng chờ. Đổi model so với lúc trước thì mọi đoạn được embed lại một lần. `EMBEDDING_DIM` phải khớp số chiều của model và cố định theo CSDL: đổi sang model khác số chiều thì phải tạo CSDL mới.
+
+### 3. Tiến trình web và worker
+
+| `ROLE` | Làm gì | Số bản |
+| --- | --- | --- |
+| `all` (mặc định) | Mọi thứ trong một tiến trình | 1 |
+| `web` | Web, API, hỏi đáp | Bao nhiêu cũng được, đặt sau Nginx/Caddy |
+| `worker` | Quét thư mục tài liệu, embedding, WhatsApp | **Đúng 1** |
+
+`web` và `worker` bắt buộc có `DATABASE_URL`. Tải tài liệu lên hay bấm "Quét lại" trên web thì worker nhận việc trong vài giây; trạng thái WhatsApp và mã QR được chia sẻ qua CSDL nên tab Quản trị ở bản web nào cũng thấy. Mỗi bản web sinh tối đa `LLM_MAX_CONCURRENT` câu trả lời cùng lúc, câu dư xếp hàng (tối đa `LLM_QUEUE_MAX`), nên tổng số câu dồn vào máy LLM là số bản web × `LLM_MAX_CONCURRENT`: đặt theo sức chịu của máy LLM. Giới hạn `CHAT_PER_MINUTE` đếm riêng trong từng bản web.
+
+Ví dụ với systemd (thư mục cài đặt `/opt/chatbot-rag`, người dùng hệ thống `chatbot`). Tệp `/etc/systemd/system/chatbot-web@.service`:
+
+```ini
+[Unit]
+Description=Chatbot RAG web %i
+After=network-online.target postgresql.service
+
+[Service]
+User=chatbot
+WorkingDirectory=/opt/chatbot-rag
+Environment=ROLE=web PORT=%i
+ExecStart=/usr/bin/node --env-file=.env src/index.ts
+Restart=always
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Tệp `chatbot-worker.service` giống hệt nhưng `Environment=ROLE=worker` và không cần `PORT`. Bật hai bản web và một worker:
+
+```bash
+sudo systemctl enable --now chatbot-web@3001 chatbot-web@3002 chatbot-worker
+```
+
+Với pm2 thì tương tự, mỗi tiến trình một lệnh, ví dụ `ROLE=web PORT=3001 pm2 start node --name web-3001 -- --env-file=.env src/index.ts` và `ROLE=worker pm2 start node --name worker -- --env-file=.env src/index.ts`, rồi `pm2 save`. Đặt Nginx cân bằng tải giữa các cổng web, bật `TRUST_PROXY=true`, và tắt bộ đệm cho luồng trả lời (`proxy_buffering off;` ở `location /api/`) để chữ hiện dần. Biến môi trường đặt trong unit/pm2 được ưu tiên hơn `.env`.
+
+### 4. Sao lưu và khôi phục
+
+`npm run backup` (có thể thêm `-- --out /mnt/backup`) tạo một bản sao lưu trong `data/backups/`, giữ `BACKUP_KEEP` bản gần nhất (mặc định 14). Chạy hằng đêm bằng cron hoặc systemd timer.
+
+- Postgres thật: dùng `pg_dump` (cần gói `postgresql-client` cùng phiên bản chính với máy chủ), ra tệp `.dump`. Khôi phục: `pg_restore --clean --if-exists --no-owner -d chatbot chatbot-rag-<thời điểm>.dump`.
+- Postgres nhúng: phải dừng server trước. Khôi phục: dừng server, đổi tên `data/pgdata` cũ, tạo lại thư mục trống, `tar -xzf chatbot-rag-<thời điểm>.tar.gz -C data/pgdata`, xoá `data/pgdata/.chatbot-rag.lock` nếu có.
+
+Bản sao lưu CSDL không gồm tệp: thư mục tài liệu (`DOCS_DIR`), tệp đính kèm WhatsApp (`data/media`) và phiên WhatsApp (`data/wa-auth`) cần được sao lưu bằng công cụ sao lưu tệp của công ty.
 
 ## API cho hệ thống khác
 
@@ -101,7 +193,7 @@ Quản trị viên tạo khoá trong tab Quản trị → **Khoá API**. Mỗi k
 curl http://localhost:3000/api/v1/ask -H "Authorization: Bearer $CHATBOT_API_KEY" -H "Content-Type: application/json" -d '{"question": "Giờ làm việc của công ty?"}'
 ```
 
-Lỗi trả về dạng `{ "error": "..." }`: `401` khoá sai hoặc đã thu hồi (không bao giờ bị coi là khách), `403` thiếu quyền, `429` quá giới hạn (`CHAT_PER_MINUTE`, mặc định 20 câu hỏi mỗi phút cho một tài khoản; `/api/v1/search` được gấp 3 lần), `502` không gọi được mô hình. Quản lý tài khoản, phòng ban và khoá nằm ở `/api/admin/*`, chỉ dùng được bằng phiên đăng nhập hoặc khoá của quản trị viên.
+Lỗi trả về dạng `{ "error": "..." }`: `401` khoá sai hoặc đã thu hồi (không bao giờ bị coi là khách), `403` thiếu quyền, `429` quá giới hạn (`CHAT_PER_MINUTE`, mặc định 20 câu hỏi mỗi phút cho một tài khoản; `/api/v1/search` được gấp 3 lần), `502` không gọi được mô hình, `503` mô hình đang bận (hàng chờ đầy hoặc chờ quá `LLM_QUEUE_TIMEOUT_SECONDS`; gọi lại sau số giây trong tiêu đề `Retry-After`). Quản lý tài khoản, phòng ban và khoá nằm ở `/api/admin/*`, chỉ dùng được bằng phiên đăng nhập hoặc khoá của quản trị viên.
 
 ## Báo lỗi biểu mẫu
 
@@ -113,10 +205,12 @@ Nút **Báo lỗi** có ở mỗi nguồn trong câu trả lời và trong tab B
 | --- | --- |
 | `src/whatsapp.ts` | Kết nối Baileys, lọc nhóm, tải tệp, xử lý sửa/thu hồi, gửi tin báo lỗi |
 | `src/ingest.ts` | Chuẩn hoá thông báo và tài liệu, nhận diện link/biểu mẫu |
-| `src/store.ts` | SQLite: nguồn, đoạn, vector, FTS5, tìm kiếm lai (vector + từ khoá không dấu, gộp bằng RRF) |
+| `src/db.ts` | Kết nối Postgres (`DATABASE_URL`) hoặc Postgres nhúng, migration, transaction |
+| `src/store.ts` | Nguồn, đoạn, vector (pgvector HNSW), tìm từ khoá (tsvector không dấu), tìm kiếm lai gộp bằng RRF |
 | `src/rag.ts` | Dựng ngữ cảnh có đánh số nguồn và prompt cho LLM |
-| `src/ai.ts`, `src/embeddings.ts` | Gọi LLM (stream) và tạo embedding |
-| `src/accounts.ts` | Tài khoản, vai trò, phòng ban, khoá API, quyền xem của từng người |
+| `src/ai.ts`, `src/embeddings.ts` | Gọi LLM (stream, giới hạn số câu cùng lúc) và tạo embedding (thử lại khi lỗi) |
+| `src/accounts.ts`, `src/audit.ts` | Tài khoản, vai trò, phòng ban, khoá API, nhập CSV, quyền xem của từng người; nhật ký quản trị |
+| `src/cli/` | `ingest-docs`, `reset-admin`, `seed-demo`, `backup`, `migrate-from-sqlite` |
 | `src/server.ts` | API cho web (`/api`) và cho hệ thống khác (`/api/v1`), SSE, kiểm tra quyền, tải tệp |
 | `public/` | Giao diện web (không dùng framework); `admin.js` là trang Quản trị |
 | `test/e2e/guardrails.e2e.ts` | Test đầu-cuối với LLM thật: thử dụ trợ lý trả lời ngoài phạm vi, lộ prompt, làm theo lệnh cài trong thông báo |
@@ -142,10 +236,10 @@ npm run test:e2e
 - Baileys 7.0.1 có hai lỗi làm điện thoại báo "kiểm tra kết nối và thử lại" khi quét QR: dùng phiên bản WhatsApp Web cũ và không xử lý yêu cầu đổi khoá ghép nối (`companion_reg_refresh`, xem WhiskeySockets/Baileys#2765). `src/whatsapp.ts` đang tự vá cả hai; khi thư viện sửa chính thức thì có thể gỡ phần vá.
 - Nhóm kiểu mới chỉ cho biết mã ẩn danh (LID) của người gửi. Bot tra số điện thoại từ bảng ánh xạ trong phiên WhatsApp, nhưng chỉ lưu ở server để nhắn báo lỗi: số điện thoại không được hiển thị trên web và không đưa cho LLM. Tin lịch sử không kèm tên hiển thị, nên người đăng để trống cho tới khi họ đăng tin mới.
 - WhatsApp chỉ gửi một phần lịch sử gần đây lúc liên kết (với nhóm đã thử là khoảng 7 tuần); thông báo cũ hơn chưa có trong chỉ mục.
-- Tìm vector quét toàn bộ trong RAM (khoảng 4 KB và 0,6 micro giây cho mỗi đoạn với bge-m3, đo trên Apple M6): 300 nghìn đoạn mất khoảng 0,2 giây mỗi câu hỏi và 1,2 GB RAM. Quá cỡ đó nên chuyển sang sqlite-vec hoặc một vector DB.
-- Phiên đăng nhập web lưu trong SQLite, khởi động lại server không phải đăng nhập lại.
+- Tìm vector dùng chỉ mục HNSW của pgvector (tìm gần đúng), lọc quyền ngay trong lúc tìm. Chưa đo hiệu năng trên kho hàng chục triệu đoạn; nếu thấy thiếu kết quả ở phòng ban nhỏ thì tăng `HNSW_EF_SEARCH`.
+- Phiên đăng nhập web và đếm đăng nhập sai lưu trong CSDL, dùng chung giữa các bản web; khởi động lại server không phải đăng nhập lại.
 - Một nguồn chỉ thuộc một phòng ban (hoặc dùng chung), chưa gắn được cho nhiều phòng ban cùng lúc. Chỉ nghe một nhóm WhatsApp, nên mọi thông báo mới vào cùng một phân vùng; muốn tách thì quản trị viên chuyển từng tin.
-- Chưa có nhật ký thao tác quản trị, chưa có đăng nhập một lần (SSO) hay xác thực hai bước. Giới hạn tần suất lưu trong RAM. Đăng nhập sai quá `LOGIN_PER_10_MIN` lần trong 10 phút thì tên đăng nhập đó bị khoá tạm (một IP được sai gấp 10 lần); đăng nhập đúng không bị tính. `GET /healthz` trả `{ "ok": true }` cho load balancer hoặc giám sát.
+- Chưa có đăng nhập một lần (SSO) hay xác thực hai bước. Giới hạn số câu hỏi mỗi phút lưu trong RAM của từng bản web. Đăng nhập sai quá `LOGIN_PER_10_MIN` lần trong 10 phút thì tên đăng nhập đó bị khoá tạm (một IP được sai gấp 10 lần); đăng nhập đúng không bị tính. `GET /healthz` trả `{ "ok": true }` cho load balancer hoặc giám sát.
 - Test chống lợi dụng dùng bộ câu tự soạn: qua hết không có nghĩa là không còn cách lách, chỉ là các kiểu phổ biến đã bị chặn. Lớp bảo vệ chắc chắn là việc lọc dữ liệu theo quyền trước khi đưa cho LLM, không phải lời dặn trong prompt.
 - Chỉ nghe một nhóm; video và ghi âm chỉ lấy phần chú thích.
 

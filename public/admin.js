@@ -45,6 +45,7 @@ async function api(path, options = {}) {
   const res = await fetch(path, init);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Lỗi ${res.status}`);
+  if (options.withTotal) return { data, total: Number(res.headers.get('X-Total-Count') ?? data.length) };
   return data;
 }
 
@@ -92,6 +93,12 @@ let users = [];
 let pollTimer = null;
 let groupDirty = false;
 let dataKind = 'announcement';
+const USER_PAGE = 50;
+let userQuery = '';
+let userTotal = 0;
+let auditAction = '';
+let auditEntries = [];
+const AUDIT_PAGE = 50;
 
 const departmentName = (id) =>
   id === null || id === undefined
@@ -191,6 +198,7 @@ function renderShell() {
       section('adm-users', 'Tài khoản và phân quyền'),
       section('adm-keys', 'Khoá API', 'Dành cho hệ thống khác gọi vào trợ lý. Mỗi khoá gắn với một tài khoản và chỉ thấy đúng dữ liệu tài khoản đó được thấy.'),
       section('adm-data', 'Phân vùng dữ liệu', 'Chuyển một thông báo hoặc tài liệu sang phòng ban khác, hoặc đưa về dữ liệu dùng chung.'),
+      section('adm-audit', 'Nhật ký quản trị', 'Ai đã làm gì, lúc nào: tạo/sửa/xoá tài khoản, khoá API, phòng ban, tài liệu và cài đặt. Mật khẩu và khoá không bao giờ được ghi vào đây.'),
     ],
     !admin && el('div', { class: 'card panel', id: 'adm-mine' }),
     section('adm-reports', 'Báo lỗi biểu mẫu'),
@@ -282,6 +290,11 @@ function renderStats(status) {
       el('dt', { text: 'Đoạn đã đánh chỉ mục' }), el('dd', { text: s.pendingEmbeddings ? `${s.chunks - s.pendingEmbeddings}/${s.chunks} (đang xử lý…)` : s.chunks }),
       el('dt', { text: 'Mô hình trả lời' }), el('dd', { text: status.llm.model }),
       el('dt', { text: 'Embedding' }), el('dd', { text: `${status.embedding.model} (${status.embedding.provider === 'local' ? 'chạy trên máy' : 'API'})` }),
+      status.llm.max !== undefined && [
+        el('dt', { text: 'Đang trả lời' }),
+        el('dd', { text: `${status.llm.active}/${status.llm.max} câu${status.llm.queued ? ` · ${status.llm.queued} câu đang chờ (tối đa ${status.llm.queueMax})` : ''}` }),
+      ],
+      status.role && status.role !== 'all' && [el('dt', { text: 'Tiến trình này' }), el('dd', { text: status.role === 'web' ? 'Web (quét tài liệu và WhatsApp do worker lo)' : status.role })],
     ),
     el(
       'div',
@@ -395,17 +408,68 @@ async function removeDepartment(department) {
 
 // ── Tài khoản ────────────────────────────────────────────────────────
 
-async function loadUsers() {
-  users = await api('/api/admin/users');
-  const box = body('adm-users');
-  if (!box) return;
+/** Thanh công cụ chỉ dựng một lần để ô tìm kiếm không mất con trỏ khi danh sách vẽ lại. */
+function renderUserToolbar(box) {
+  if ($('#adm-user-list', box)) return;
+  let timer;
+  const search = el('input', {
+    class: 'adm-input',
+    type: 'search',
+    maxlength: 100,
+    placeholder: 'Tìm theo tên đăng nhập hoặc tên hiển thị',
+    'aria-label': 'Tìm tài khoản',
+    value: userQuery,
+    oninput: (e) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        userQuery = e.target.value.trim();
+        loadUsers().catch((err) => toast(err.message));
+      }, 300);
+    },
+  });
   fill(
     box,
-    el('div', { class: 'adm-inline' }, el('button', { class: 'btn primary', type: 'button', onclick: () => editUser(null) }, icon('user-plus'), 'Thêm tài khoản')),
     el(
       'div',
-      { class: 'list' },
-      users.map((u) =>
+      { class: 'adm-inline' },
+      search,
+      el('button', { class: 'btn primary', type: 'button', onclick: () => editUser(null) }, icon('user-plus'), 'Thêm tài khoản'),
+      el('button', { class: 'btn', type: 'button', text: 'Nhập từ CSV', onclick: importUsers }),
+    ),
+    el('p', { class: 'small muted', id: 'adm-user-count', 'aria-live': 'polite' }),
+    el('div', { class: 'list', id: 'adm-user-list' }),
+    el('div', { class: 'adm-inline', id: 'adm-user-more' }),
+  );
+}
+
+/** Tải trang đầu (append = false) hoặc trang kế tiếp của danh sách tài khoản theo ô tìm kiếm. */
+async function loadUsers({ append = false } = {}) {
+  const offset = append ? users.length : 0;
+  const params = new URLSearchParams({ limit: String(USER_PAGE), offset: String(offset) });
+  if (userQuery) params.set('q', userQuery);
+  const { data, total } = await api(`/api/admin/users?${params}`, { withTotal: true });
+  users = append ? [...users, ...data] : data;
+  userTotal = total;
+  const box = body('adm-users');
+  if (!box) return;
+  renderUserToolbar(box);
+  $('#adm-user-count', box).textContent = userQuery
+    ? `${userTotal} tài khoản khớp "${userQuery}"`
+    : `${userTotal} tài khoản`;
+  fill(
+    $('#adm-user-more', box),
+    users.length < userTotal &&
+      el('button', {
+        class: 'btn',
+        type: 'button',
+        text: `Tải thêm (${users.length}/${userTotal})`,
+        onclick: () => loadUsers({ append: true }).catch((err) => toast(err.message)),
+      }),
+  );
+  fill(
+    $('#adm-user-list', box),
+    users.length === 0 && el('div', { class: 'placeholder', text: userQuery ? 'Không có tài khoản nào khớp.' : 'Chưa có tài khoản nào.' }),
+    users.map((u) =>
         el(
           'article',
           { class: 'card adm-row' },
@@ -433,9 +497,71 @@ async function loadUsers() {
           ),
         ),
       ),
-    ),
   );
   renderKeyForm();
+}
+
+const csvCell = (value) => (/[",;\n\r]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value);
+
+/** Hộp thoại nhập tài khoản hàng loạt từ tệp CSV (hoặc dán nội dung). */
+function importUsers() {
+  openDialog('Nhập tài khoản từ CSV', ({ close, fail, form }) => {
+    const file = el('input', { type: 'file', accept: '.csv,text/csv,text/plain' });
+    const text = el('textarea', { rows: 6, spellcheck: 'false', placeholder: 'username,name,role,departments,password\nlan.nguyen,Nguyễn Lan,user,ke-toan,\nminh.tran,Trần Minh,manager,ke-toan|nhan-su,' });
+    const submit = el('button', { class: 'btn primary', type: 'submit', text: 'Nhập' });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const csv = file.files?.[0] ? await file.files[0].text() : text.value;
+      if (!csv.trim()) return fail('Hãy chọn tệp CSV hoặc dán nội dung vào ô bên dưới.');
+      submit.disabled = true;
+      try {
+        const result = await api('/api/admin/users/import', { method: 'POST', body: { csv } });
+        close();
+        showImportResult(result);
+        await Promise.all([loadUsers(), loadDepartments(), loadAudit()]);
+      } catch (err) {
+        fail(err.message);
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    return [
+      el(
+        'p',
+        { class: 'small muted' },
+        'Dòng đầu là tiêu đề cột. Bắt buộc có cột username; tuỳ chọn: name, role (user, manager, admin), departments (slug hoặc tên phòng ban, nhiều phòng ban cách nhau bằng dấu |), password. ',
+        'Để trống mật khẩu thì hệ thống tự sinh và chỉ hiện một lần sau khi nhập. Tài khoản đã tồn tại được bỏ qua, không bị sửa. Tối đa 10.000 dòng mỗi lần.',
+      ),
+      el('label', {}, el('span', { text: 'Tệp CSV' }), file),
+      el('label', {}, el('span', {}, 'Hoặc dán nội dung ', el('span', { class: 'optional', text: '(dùng khi không chọn tệp)' })), text),
+      el('div', { class: 'dialog-actions' }, el('button', { class: 'btn', type: 'button', text: 'Huỷ', onclick: close }), submit),
+    ];
+  });
+}
+
+function showImportResult(result) {
+  const withPassword = result.created.filter((c) => c.password);
+  const download = () => {
+    const rows = ['username,password', ...withPassword.map((c) => `${csvCell(c.username)},${csvCell(c.password)}`)];
+    const url = URL.createObjectURL(new Blob([`${rows.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8' }));
+    const link = el('a', { href: url, download: 'mat-khau-tai-khoan-moi.csv' });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const lineList = (items, describe) =>
+    el('ul', { class: 'small adm-import-list' }, items.slice(0, 200).map((item) => el('li', { text: describe(item) })), items.length > 200 && el('li', { text: `… và ${items.length - 200} dòng nữa` }));
+  openDialog('Kết quả nhập tài khoản', ({ close }) => [
+    el('p', { text: `Đã tạo ${result.created.length} tài khoản · bỏ qua ${result.skipped.length} · lỗi ${result.errors.length}.` }),
+    withPassword.length > 0 && [
+      el('p', { class: 'muted', text: `${withPassword.length} tài khoản được tự sinh mật khẩu. Hãy tải danh sách ngay: đóng hộp thoại này là không xem lại được, chỉ có thể đặt lại mật khẩu.` }),
+      el('button', { class: 'btn', type: 'button', text: 'Tải danh sách mật khẩu (CSV)', onclick: download }),
+    ],
+    result.skipped.length > 0 && [el('h4', { text: 'Bỏ qua' }), lineList(result.skipped, (s) => `Dòng ${s.line}: ${s.username} (${s.reason})`)],
+    result.errors.length > 0 && [el('h4', { text: 'Lỗi' }), lineList(result.errors, (e) => `Dòng ${e.line}: ${e.error}`)],
+    el('div', { class: 'dialog-actions' }, el('button', { class: 'btn primary', type: 'button', text: withPassword.length ? 'Đã lưu mật khẩu' : 'Đóng', onclick: close })),
+  ]);
 }
 
 function editUser(user) {
@@ -509,7 +635,14 @@ async function removeUser(user) {
 function renderKeyForm() {
   const slot = $('#adm-key-form');
   if (!slot) return;
-  const owner = el('select', { 'aria-label': 'Tài khoản sở hữu khoá' }, users.filter((u) => u.active).map((u) => el('option', { value: u.id, selected: u.id === me.id, text: `${u.name} (${ROLE_LABEL[u.role]})` })));
+  // Chỉ liệt kê tài khoản đang hiện ở mục Tài khoản (kho lớn thì tìm ở đó trước), luôn kèm chính mình.
+  const candidates = users.filter((u) => u.active);
+  if (!candidates.some((u) => u.id === me.id)) candidates.unshift({ id: me.id, name: me.name ?? me.username, role: me.role });
+  const owner = el(
+    'select',
+    { 'aria-label': 'Tài khoản sở hữu khoá (tìm ở mục Tài khoản nếu không thấy)' },
+    candidates.map((u) => el('option', { value: u.id, selected: u.id === me.id, text: `${u.name} (${ROLE_LABEL[u.role]})` })),
+  );
   const label = el('input', { class: 'adm-input', type: 'text', maxlength: 60, placeholder: 'Dùng cho việc gì, ví dụ: Cổng nhân sự', 'aria-label': 'Tên gợi nhớ của khoá', required: true });
   fill(
     slot,
@@ -696,6 +829,95 @@ async function loadReports() {
   );
 }
 
+// ── Nhật ký quản trị ─────────────────────────────────────────────────
+
+const AUDIT_LABEL = {
+  'user.create': 'Tạo tài khoản',
+  'user.update': 'Sửa tài khoản',
+  'user.delete': 'Xoá tài khoản',
+  'user.import': 'Nhập tài khoản từ CSV',
+  'api_key.create': 'Tạo khoá API',
+  'api_key.revoke': 'Thu hồi khoá API',
+  'department.create': 'Thêm phòng ban',
+  'department.rename': 'Đổi tên phòng ban',
+  'department.delete': 'Xoá phòng ban',
+  'document.upload': 'Tải tài liệu lên',
+  'document.delete': 'Xoá tài liệu',
+  'documents.rescan': 'Quét lại tài liệu',
+  'source.department': 'Chuyển phân vùng dữ liệu',
+  'settings.guest_access': 'Đổi quyền truy cập của khách',
+  'whatsapp.group': 'Đổi nhóm WhatsApp',
+};
+
+/** Chi tiết lưu dạng JSON; hiện thành "khoá: giá trị" ngắn gọn, mảng dài thì cắt bớt. */
+function auditDetail(detail) {
+  if (!detail) return '';
+  let parsed;
+  try {
+    parsed = JSON.parse(detail);
+  } catch {
+    return detail;
+  }
+  if (!parsed || typeof parsed !== 'object') return String(parsed);
+  return Object.entries(parsed)
+    .map(([key, value]) => {
+      const shown = Array.isArray(value) ? (value.length > 10 ? `${value.slice(0, 10).join(', ')} … (+${value.length - 10})` : value.join(', ')) : value === null ? '—' : String(value);
+      return `${key}: ${shown}`;
+    })
+    .join(' · ');
+}
+
+async function loadAudit({ append = false } = {}) {
+  const box = body('adm-audit');
+  if (!box) return;
+  const params = new URLSearchParams({ limit: String(AUDIT_PAGE) });
+  if (auditAction) params.set('action', auditAction);
+  if (append && auditEntries.length) params.set('before', String(auditEntries.at(-1).id));
+  const page = await api(`/api/admin/audit?${params}`);
+  auditEntries = append ? [...auditEntries, ...page] : page;
+  fill(
+    box,
+    el(
+      'div',
+      { class: 'adm-inline' },
+      el(
+        'select',
+        {
+          'aria-label': 'Lọc theo thao tác',
+          onchange: (e) => {
+            auditAction = e.target.value;
+            loadAudit().catch((err) => toast(err.message));
+          },
+        },
+        el('option', { value: '', selected: auditAction === '', text: 'Mọi thao tác' }),
+        Object.entries(AUDIT_LABEL).map(([value, label]) => el('option', { value, selected: auditAction === value, text: label })),
+      ),
+      el('button', { class: 'btn', type: 'button', text: 'Làm mới', onclick: () => loadAudit().catch((err) => toast(err.message)) }),
+    ),
+    el(
+      'div',
+      { class: 'list' },
+      auditEntries.length
+        ? auditEntries.map((entry) =>
+            el(
+              'article',
+              { class: 'card adm-row' },
+              el(
+                'div',
+                { class: 'adm-main' },
+                el('div', { class: 'adm-title' }, el('span', { class: 'card-title', text: AUDIT_LABEL[entry.action] ?? entry.action }), entry.target && el('span', { class: 'badge neutral', text: `#${entry.target}` })),
+                el('div', { class: 'card-meta', text: [entry.date, entry.actor ? `bởi ${entry.actor}` : 'hệ thống', entry.ip].filter(Boolean).join(' · ') }),
+                entry.detail && el('div', { class: 'small muted', text: auditDetail(entry.detail) }),
+              ),
+            ),
+          )
+        : el('div', { class: 'placeholder', text: 'Chưa có thao tác nào được ghi lại.' }),
+    ),
+    page.length === AUDIT_PAGE &&
+      el('div', { class: 'adm-inline' }, el('button', { class: 'btn', type: 'button', text: 'Xem cũ hơn', onclick: () => loadAudit({ append: true }).catch((err) => toast(err.message)) })),
+  );
+}
+
 function renderMine() {
   const box = $('#adm-mine');
   if (!box) return;
@@ -724,7 +946,7 @@ async function load() {
   renderShell();
   if (me.role === 'admin') {
     await loadDepartments();
-    await Promise.all([loadStatus(), loadUsers(), loadKeys(), loadData(), loadReports()]);
+    await Promise.all([loadStatus(), loadUsers(), loadKeys(), loadData(), loadReports(), loadAudit()]);
     pollTimer = setInterval(() => {
       if (view.classList.contains('active') && !document.hidden) loadStatus().catch(() => {});
     }, 5000);
